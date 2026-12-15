@@ -1,0 +1,103 @@
+' BOOTH出品ZIP点検: 点検結果モデル。
+' 点検は読み取り専用で、ZIPの修正・再圧縮は行わない。
+
+Public Enum FindingSeverity
+    Info = 0
+    Warning = 1
+    [Error] = 2
+End Enum
+
+Public Class Finding
+    Public Property Category As String = ""
+    Public Property Severity As FindingSeverity = FindingSeverity.Info
+    Public Property Target As String = ""
+    Public Property Message As String = ""
+    Public Property Suggestion As String = ""
+
+    Public ReadOnly Property SeverityLabel As String
+        Get
+            Select Case Severity
+                Case FindingSeverity.Error : Return "エラー"
+                Case FindingSeverity.Warning : Return "警告"
+                Case Else : Return "情報"
+            End Select
+        End Get
+    End Property
+
+    ' 差分比較(有料版)用の安定キー。秘密らしき文字列はマスク済みの
+    ' Messageしか入らないため、キーにも生の値は含まれない。
+    Public ReadOnly Property Key As String
+        Get
+            Return Category & "|" & SeverityLabel & "|" & Target & "|" & Message
+        End Get
+    End Property
+End Class
+
+Public Class ZipEntryInfo
+    Public Property FullName As String = ""
+    Public Property Name As String = ""
+    Public Property Length As Long
+    Public Property IsDirectory As Boolean
+    Public Property HasUtf8NameFlag As Boolean?
+End Class
+
+Public Class VersionMention
+    Public Property Source As String = ""
+    Public Property Version As String = ""
+End Class
+
+Public Class InspectionOptions
+    ' 期待する版数(空なら照合しない)。有料版プリセットから渡される。
+    Public Property ExpectedVersion As String = ""
+    ' 必須ファイル名(部分一致、大文字小文字を区別しない)。
+    Public Property RequiredFilePatterns As New List(Of String)
+    ' 混入チェックから除外するパターン(部分一致)。
+    Public Property IgnorePatterns As New List(Of String)
+End Class
+
+Public Class InspectionResult
+    Public Property ZipPath As String = ""
+    Public Property ZipFileName As String = ""
+    Public Property InspectedAt As DateTime = DateTime.Now
+    Public Property Entries As New List(Of ZipEntryInfo)
+    Public Property Findings As New List(Of Finding)
+    Public Property Versions As New List(Of VersionMention)
+    Public Property FatalError As String = ""
+
+    Public ReadOnly Property ErrorCount As Integer
+        Get
+            Return Findings.Where(Function(f) f.Severity = FindingSeverity.Error).Count()
+        End Get
+    End Property
+
+    Public ReadOnly Property WarningCount As Integer
+        Get
+            Return Findings.Where(Function(f) f.Severity = FindingSeverity.Warning).Count()
+        End Get
+    End Property
+
+    Public ReadOnly Property InfoCount As Integer
+        Get
+            Return Findings.Where(Function(f) f.Severity = FindingSeverity.Info).Count()
+        End Get
+    End Property
+
+    Public ReadOnly Property FileCount As Integer
+        Get
+            Return Entries.Where(Function(e) Not e.IsDirectory).Count()
+        End Get
+    End Property
+
+    Public ReadOnly Property TotalBytes As Long
+        Get
+            Return Entries.Sum(Function(e) e.Length)
+        End Get
+    End Property
+
+    Public Sub Add(category As String, severity As FindingSeverity, target As String,
+                   message As String, suggestion As String)
+        Findings.Add(New Finding With {
+            .Category = category, .Severity = severity, .Target = target,
+            .Message = message, .Suggestion = suggestion})
+    End Sub
+End Class

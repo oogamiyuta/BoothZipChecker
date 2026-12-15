@@ -1,0 +1,540 @@
+Imports System.Diagnostics
+Imports System.IO
+Imports System.IO.Compression
+Imports System.Text
+Imports System.Text.RegularExpressions
+
+' 出品予定ZIPの読み取り専用点検。
+' ZIPは開いて読むだけで、修正・再圧縮・展開先への書き出しはしない
+' (exeの版数取得のためだけに一時ファイルへ1件ずつ取り出し、すぐ消す)。
+Public Module ZipInspector
+
+    Private ReadOnly VersionRegex As New Regex(
+        "(?<![0-9])v?(\d+\.\d+(?:\.\d+){0,2})(?![0-9])",
+        RegexOptions.IgnoreCase Or RegexOptions.Compiled)
+
+    Private ReadOnly TextExtensions As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
+        ".txt", ".md", ".json", ".xml", ".config", ".ini", ".cfg", ".yml", ".yaml",
+        ".vb", ".cs", ".ps1", ".bat", ".cmd", ".env", ".toml", ".properties", ".iss"}
+
+    Private Const MaxTextScanBytes As Long = 2L * 1024 * 1024
+    Private Const MaxExeVersionBytes As Long = 300L * 1024 * 1024
+
+    Public Function Inspect(zipPath As String,
+                            Optional options As InspectionOptions = Nothing) As InspectionResult
+        If options Is Nothing Then options = New InspectionOptions()
+        Dim result As New InspectionResult With {
+            .ZipPath = zipPath,
+            .ZipFileName = Path.GetFileName(zipPath),
+            .InspectedAt = DateTime.Now}
+
+        If Not File.Exists(zipPath) Then
+            result.FatalError = "ファイルが見つかりません: " & result.ZipFileName
+            result.Add("読込", FindingSeverity.Error, result.ZipFileName,
+                       "ZIPファイルが見つかりません。", "パスを確認してください。")
+            Return result
+        End If
+
+        Dim utf8Flags As Dictionary(Of String, Boolean) = ReadUtf8NameFlags(zipPath)
+        Dim textContents As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        Dim exeVersions As New List(Of VersionMention)
+
+        Try
+            Using fs As New FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read)
+                Using archive As New ZipArchive(fs, ZipArchiveMode.Read)
+                    For Each entry In archive.Entries
+                        Dim info As New ZipEntryInfo With {
+                            .FullName = entry.FullName.Replace("\"c, "/"c),
+                            .Name = entry.Name,
+                            .Length = entry.Length,
+                            .IsDirectory = entry.FullName.EndsWith("/") OrElse
+                                           entry.FullName.EndsWith("\") OrElse entry.Name = ""}
+                        Dim flag As Boolean
+                        If utf8Flags.TryGetValue(entry.FullName, flag) Then
+                            info.HasUtf8NameFlag = flag
+                        End If
+                        result.Entries.Add(info)
+
+                        If Not info.IsDirectory Then
+                            Dim ext = Path.GetExtension(entry.Name)
+                            If TextExtensions.Contains(ext) AndAlso entry.Length <= MaxTextScanBytes Then
+                                textContents(info.FullName) = ReadEntryText(entry)
+                            End If
+                            If ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) AndAlso
+                               entry.Length <= MaxExeVersionBytes Then
+                                Dim v = ReadExeFileVersion(entry)
+                                If v <> "" Then
+                                    exeVersions.Add(New VersionMention With {
+                                        .Source = "exeファイル版数(" & info.FullName & ")",
+                                        .Version = NormalizeVersion(v)})
+                                End If
+                            End If
+                        End If
+                    Next
+                End Using
+            End Using
+        Catch ex As InvalidDataException
+            result.FatalError = "ZIPとして読み取れませんでした。"
+            result.Add("読込", FindingSeverity.Error, result.ZipFileName,
+                       "ZIPとして読み取れませんでした(" & ex.Message & ")。",
+                       "圧縮し直して、開けることを確認してから出品してください。")
+            Return result
+        Catch ex As Exception
+            result.FatalError = ex.Message
+            result.Add("読込", FindingSeverity.Error, result.ZipFileName,
+                       "読み取りに失敗しました(" & ex.Message & ")。",
+                       "ファイルが他ソフトで開かれていないか確認してください。")
+            Return result
+        End Try
+
+        If result.FileCount = 0 Then
+            result.Add("構成", FindingSeverity.Error, result.ZipFileName,
+                       "ファイルが1件も入っていません。",
+                       "出品物一式を入れて圧縮し直してください。")
+            Return result
+        End If
+
+        CheckDocuments(result)
+        CheckRequiredFiles(result, options)
+        CheckVersions(result, textContents, exeVersions, options)
+        CheckFolderStructure(result)
+        CheckContamination(result, options)
+        CheckSecrets(result, textContents)
+        CheckJapaneseNames(result)
+        Return result
+    End Function
+
+    ' ---------- 必須ドキュメント ----------
+
+    Private Sub CheckDocuments(result As InspectionResult)
+        Dim names = result.Entries.Where(Function(e) Not e.IsDirectory).
+            Select(Function(e) e.Name).ToList()
+
+        If Not names.Any(Function(n) IsReadmeName(n)) Then
+            result.Add("ドキュメント", FindingSeverity.Warning, "(ZIP全体)",
+                       "README(読んでほしい説明ファイル)が見つかりません。",
+                       "README.txt や README.md を同梱し、使い方・動作環境・連絡先を書いてください。")
+        End If
+        If Not names.Any(Function(n) IsEulaName(n)) Then
+            result.Add("ドキュメント", FindingSeverity.Warning, "(ZIP全体)",
+                       "利用規約(EULA/ライセンス)が見つかりません。",
+                       "LICENSE.txt や 利用規約.txt を同梱し、再配布・商用利用の可否を明記してください。")
+        End If
+        If Not names.Any(Function(n) IsChangelogName(n)) Then
+            result.Add("ドキュメント", FindingSeverity.Info, "(ZIP全体)",
+                       "更新履歴(CHANGELOG)が見つかりません。",
+                       "更新履歴.txt を同梱すると、購入者が版の違いを確認しやすくなります。")
+        End If
+    End Sub
+
+    Public Function IsReadmeName(name As String) As Boolean
+        Dim lower = name.ToLowerInvariant()
+        Return lower.StartsWith("readme") OrElse lower.StartsWith("read_me") OrElse
+               name.StartsWith("読んで") OrElse name.StartsWith("はじめに") OrElse
+               name.StartsWith("最初に") OrElse lower.StartsWith("manual")
+    End Function
+
+    Public Function IsEulaName(name As String) As Boolean
+        Dim lower = name.ToLowerInvariant()
+        Return lower.StartsWith("license") OrElse lower.StartsWith("licence") OrElse
+               lower.StartsWith("eula") OrElse lower.StartsWith("copying") OrElse
+               name.Contains("利用規約") OrElse name.Contains("ライセンス") OrElse
+               name.Contains("使用許諾")
+    End Function
+
+    Public Function IsChangelogName(name As String) As Boolean
+        Dim lower = name.ToLowerInvariant()
+        Return lower.StartsWith("changelog") OrElse lower.StartsWith("change_log") OrElse
+               lower.StartsWith("history") OrElse lower.StartsWith("release") OrElse
+               name.Contains("更新履歴") OrElse name.Contains("変更履歴") OrElse
+               name.Contains("改訂履歴")
+    End Function
+
+    Private Sub CheckRequiredFiles(result As InspectionResult, options As InspectionOptions)
+        For Each pattern In options.RequiredFilePatterns
+            If String.IsNullOrWhiteSpace(pattern) Then Continue For
+            Dim found = result.Entries.Any(
+                Function(e) e.FullName.IndexOf(pattern.Trim(),
+                    StringComparison.OrdinalIgnoreCase) >= 0)
+            If Not found Then
+                result.Add("必須ファイル", FindingSeverity.Error, pattern.Trim(),
+                           "プリセットの必須ファイル「" & pattern.Trim() & "」が見つかりません。",
+                           "同梱漏れでないか確認し、不要ならプリセットから外してください。")
+            End If
+        Next
+    End Sub
+
+    ' ---------- 版数表記 ----------
+
+    Private Sub CheckVersions(result As InspectionResult,
+                              textContents As Dictionary(Of String, String),
+                              exeVersions As List(Of VersionMention),
+                              options As InspectionOptions)
+        AddVersionMentions(result, "ZIPファイル名", result.ZipFileName)
+
+        Dim topFolders = result.Entries.
+            Select(Function(e) e.FullName.Split("/"c)(0)).
+            Where(Function(s) s <> "").Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+        For Each folder In topFolders
+            AddVersionMentions(result, "トップフォルダ名", folder)
+        Next
+
+        For Each entry In result.Entries.Where(Function(e) Not e.IsDirectory)
+            If IsReadmeName(entry.Name) OrElse IsChangelogName(entry.Name) Then
+                Dim text As String = Nothing
+                If textContents.TryGetValue(entry.FullName, text) Then
+                    ' 先頭付近の版数表記だけを見る(履歴の旧版数と混同しないため)。
+                    Dim head = If(text.Length > 2000, text.Substring(0, 2000), text)
+                    AddVersionMentions(result, entry.Name & " の冒頭", head)
+                End If
+            End If
+            Dim ext = Path.GetExtension(entry.Name)
+            If ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) OrElse
+               ext.Equals(".msi", StringComparison.OrdinalIgnoreCase) Then
+                AddVersionMentions(result, "exe/インストーラー名(" & entry.FullName & ")", entry.Name)
+            End If
+        Next
+
+        result.Versions.AddRange(exeVersions)
+
+        Dim distinct = result.Versions.Select(Function(v) v.Version).
+            Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+        If distinct.Count = 0 Then
+            result.Add("版数", FindingSeverity.Info, "(ZIP全体)",
+                       "版数表記(v1.0.0 など)がどこにも見つかりません。",
+                       "ZIP名かREADME冒頭に版数を書くと、購入者が新旧を判別できます。")
+        ElseIf distinct.Count > 1 Then
+            Dim detail = String.Join(" / ", result.Versions.
+                Select(Function(v) v.Source & ": " & v.Version))
+            result.Add("版数", FindingSeverity.Warning, "(ZIP全体)",
+                       "版数表記が食い違っています(" & detail & ")。",
+                       "古い表記が残っていないか確認し、すべて同じ版数にそろえてください。")
+        End If
+
+        If Not String.IsNullOrWhiteSpace(options.ExpectedVersion) Then
+            Dim expected = NormalizeVersion(options.ExpectedVersion.Trim())
+            If distinct.Count > 0 AndAlso Not distinct.Contains(expected) Then
+                result.Add("版数", FindingSeverity.Warning, "(ZIP全体)",
+                           "プリセットの期待版数 " & expected & " と一致する表記がありません" &
+                           "(見つかった版数: " & String.Join(", ", distinct) & ")。",
+                           "出品する版が正しいか、プリセットの期待版数が古くないか確認してください。")
+            End If
+        End If
+    End Sub
+
+    Private Sub AddVersionMentions(result As InspectionResult, source As String, text As String)
+        If String.IsNullOrEmpty(text) Then Return
+        For Each m As Match In VersionRegex.Matches(text)
+            Dim v = NormalizeVersion(m.Groups(1).Value)
+            If Not result.Versions.Any(Function(x) x.Source = source AndAlso x.Version = v) Then
+                result.Versions.Add(New VersionMention With {.Source = source, .Version = v})
+            End If
+        Next
+    End Sub
+
+    ' 1.0.0.0 と 1.0.0 を同じ版として比べるため末尾の .0 を落とす。
+    Public Function NormalizeVersion(version As String) As String
+        Dim v = version.Trim().TrimStart("v"c, "V"c)
+        Dim parts = v.Split("."c).ToList()
+        While parts.Count > 3 AndAlso parts(parts.Count - 1) = "0"
+            parts.RemoveAt(parts.Count - 1)
+        End While
+        While parts.Count < 3
+            parts.Add("0")
+        End While
+        Return String.Join(".", parts)
+    End Function
+
+    ' ---------- フォルダ構成 ----------
+
+    Private Sub CheckFolderStructure(result As InspectionResult)
+        Dim paths = result.Entries.Select(Function(e) e.FullName).ToList()
+        Dim topSegments = paths.Select(Function(p) p.Split("/"c)(0)).
+            Where(Function(s) s <> "").Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+
+        ' 二重フォルダ: トップが1フォルダだけで、その中も1フォルダだけ。
+        If topSegments.Count = 1 Then
+            Dim top = topSegments(0)
+            Dim underTop = paths.Where(Function(p) p.StartsWith(top & "/")).
+                Select(Function(p) p.Substring(top.Length + 1)).
+                Where(Function(p) p <> "").ToList()
+            Dim secondSegments = underTop.Select(Function(p) p.Split("/"c)(0)).
+                Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+            Dim hasFileDirectly = underTop.Any(Function(p) Not p.Contains("/"))
+            If secondSegments.Count = 1 AndAlso Not hasFileDirectly Then
+                Dim second = secondSegments(0)
+                Dim sameName = String.Equals(top, second, StringComparison.OrdinalIgnoreCase)
+                result.Add("構成", FindingSeverity.Warning, top & "/" & second & "/",
+                           If(sameName,
+                              "同名フォルダが二重になっています(" & top & "/" & second & "/)。",
+                              "フォルダが二重になっています(" & top & "/" & second & "/)。"),
+                           "展開したときに余分な階層ができないよう、1階層にまとめて圧縮し直してください。")
+            End If
+        End If
+
+        ' 空フォルダ
+        For Each entry In result.Entries.Where(Function(e) e.IsDirectory)
+            Dim prefix = entry.FullName.TrimEnd("/"c) & "/"
+            Dim hasChild = result.Entries.Any(
+                Function(e) e.FullName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) AndAlso
+                            e.FullName.Length > prefix.Length)
+            If Not hasChild Then
+                result.Add("構成", FindingSeverity.Warning, entry.FullName,
+                           "空フォルダが入っています。",
+                           "不要なら削除して圧縮し直してください。必要な場合は理由をREADMEに書いてください。")
+            End If
+        Next
+
+        ' ルート直下に散らばっている場合の案内
+        Dim rootFiles = result.Entries.Where(
+            Function(e) Not e.IsDirectory AndAlso Not e.FullName.Contains("/")).Count()
+        If rootFiles >= 10 AndAlso topSegments.Count > 1 Then
+            result.Add("構成", FindingSeverity.Info, "(ZIP全体)",
+                       "ルート直下にファイルが" & rootFiles & "件散らばっています。",
+                       "商品名フォルダにまとめると、展開先が散らからず購入者に親切です。")
+        End If
+    End Sub
+
+    ' ---------- 混入 ----------
+
+    Private Sub CheckContamination(result As InspectionResult, options As InspectionOptions)
+        For Each entry In result.Entries
+            Dim path = entry.FullName
+            If options.IgnorePatterns.Any(
+                Function(p) p.Trim() <> "" AndAlso
+                            path.IndexOf(p.Trim(), StringComparison.OrdinalIgnoreCase) >= 0) Then
+                Continue For
+            End If
+            Dim segments = path.Split("/"c)
+            Dim lowerName = entry.Name.ToLowerInvariant()
+
+            If segments.Any(Function(s) s.Equals(".git", StringComparison.OrdinalIgnoreCase)) Then
+                AddContamination(result, entry, ".git フォルダ(履歴情報)が混入しています。",
+                                 "リポジトリの作業フォルダごと圧縮していないか確認してください。")
+            ElseIf segments.Any(Function(s) s.Equals(".vs", StringComparison.OrdinalIgnoreCase)) Then
+                AddContamination(result, entry, ".vs フォルダ(Visual Studio作業情報)が混入しています。",
+                                 "publish出力や配布用フォルダだけを圧縮してください。")
+            ElseIf segments.Any(Function(s) s.Equals("obj", StringComparison.OrdinalIgnoreCase)) Then
+                AddContamination(result, entry, "obj フォルダ(中間生成物)が混入しています。",
+                                 "ビルド中間生成物は出品物に不要です。配布用フォルダだけを圧縮してください。")
+            ElseIf segments.Any(Function(s) s.Equals("bin", StringComparison.OrdinalIgnoreCase)) AndAlso
+                   Not entry.IsDirectory Then
+                result.Add("混入", FindingSeverity.Info, path,
+                           "bin フォルダ配下のファイルが入っています。",
+                           "意図した同梱なら問題ありません。開発用ビルド出力の混入でないか確認してください。")
+            ElseIf lowerName.EndsWith(".pdb") Then
+                AddContamination(result, entry, "PDBファイル(デバッグ情報)が混入しています。",
+                                 "通常は出品物に不要です。publish時に除外してください。")
+            ElseIf lowerName.EndsWith(".user") OrElse lowerName.EndsWith(".suo") Then
+                AddContamination(result, entry, "個人設定ファイル(" & entry.Name & ")が混入しています。",
+                                 "開発者個人の設定です。除外して圧縮し直してください。")
+            ElseIf lowerName = ".env" OrElse lowerName.EndsWith(".pfx") OrElse
+                   lowerName.EndsWith(".key") OrElse lowerName = "id_rsa" Then
+                result.Add("混入", FindingSeverity.Error, path,
+                           "秘密情報を含みうるファイル(" & entry.Name & ")が混入しています。",
+                           "直ちに除外してください。既に公開した場合は鍵・パスワードの変更も検討してください。")
+            ElseIf lowerName = "thumbs.db" OrElse lowerName = "desktop.ini" OrElse
+                   lowerName = ".ds_store" Then
+                AddContamination(result, entry, "OSの自動生成ファイル(" & entry.Name & ")が混入しています。",
+                                 "除外して圧縮し直してください。")
+            ElseIf lowerName = "appsettings.development.json" Then
+                AddContamination(result, entry, "開発用設定ファイルが混入しています。",
+                                 "接続先や鍵が書かれていないか確認し、原則除外してください。")
+            End If
+        Next
+    End Sub
+
+    Private Sub AddContamination(result As InspectionResult, entry As ZipEntryInfo,
+                                 message As String, suggestion As String)
+        result.Add("混入", FindingSeverity.Warning, entry.FullName, message, suggestion)
+    End Sub
+
+    ' ---------- 秘密らしき文字列(値はマスク) ----------
+
+    Private Class SecretPattern
+        Public Property Label As String = ""
+        Public Property Pattern As Regex
+        Public Property ValueGroup As Integer = 1
+    End Class
+
+    Private ReadOnly SecretPatterns As SecretPattern() = {
+        New SecretPattern With {.Label = "Discord Webhook URL",
+            .Pattern = New Regex("https://(?:discord\.com|discordapp\.com)/api/webhooks/(\d+)/([\w\-]+)",
+                                 RegexOptions.Compiled), .ValueGroup = 2},
+        New SecretPattern With {.Label = "Webhook URL",
+            .Pattern = New Regex("https?://[^\s""']*webhook[^\s""']*",
+                                 RegexOptions.IgnoreCase Or RegexOptions.Compiled),
+            .ValueGroup = 0},
+        New SecretPattern With {.Label = "ユーザー名入りWindowsパス",
+            .Pattern = New Regex("[A-Za-z]:\\+Users\\+([^\\\s""']+)\\+",
+                                 RegexOptions.Compiled), .ValueGroup = 1},
+        New SecretPattern With {.Label = "ユーザー名入りホームパス",
+            .Pattern = New Regex("/(?:home|Users)/([^/\s""']+)/",
+                                 RegexOptions.Compiled), .ValueGroup = 1},
+        New SecretPattern With {.Label = "トークン/鍵らしき代入",
+            .Pattern = New Regex("(?i)(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd)\s*[:=]\s*[""']?([^\s""',;]{6,})",
+                                 RegexOptions.Compiled), .ValueGroup = 1},
+        New SecretPattern With {.Label = "Bearerトークン",
+            .Pattern = New Regex("(?i)Bearer\s+([\w\-\.]{10,})",
+                                 RegexOptions.Compiled), .ValueGroup = 1},
+        New SecretPattern With {.Label = "GitHubトークンらしき文字列",
+            .Pattern = New Regex("\b(gh[pousr]_[A-Za-z0-9]{20,})\b",
+                                 RegexOptions.Compiled), .ValueGroup = 1},
+        New SecretPattern With {.Label = "APIキーらしき文字列",
+            .Pattern = New Regex("\b(sk-[A-Za-z0-9\-_]{16,}|AKIA[0-9A-Z]{16})\b",
+                                 RegexOptions.Compiled), .ValueGroup = 1}
+    }
+
+    ' 値は先頭数文字だけ残して伏せる。レポートに生の値を残さない。
+    Public Function MaskSecret(value As String) As String
+        If String.IsNullOrEmpty(value) Then Return "***"
+        If value.Length <= 4 Then Return "***"
+        Return value.Substring(0, 4) & "***(" & value.Length & "文字)"
+    End Function
+
+    Private Sub CheckSecrets(result As InspectionResult,
+                             textContents As Dictionary(Of String, String))
+        For Each pair In textContents
+            For Each sp In SecretPatterns
+                For Each m As Match In sp.Pattern.Matches(pair.Value)
+                    Dim raw = m.Groups(sp.ValueGroup).Value
+                    If IsPlaceholder(raw) Then Continue For
+                    ' Discord専用パターンで拾ったURLを汎用Webhookで二重報告しない。
+                    If sp.Label = "Webhook URL" AndAlso
+                       raw.IndexOf("discord", StringComparison.OrdinalIgnoreCase) >= 0 Then
+                        Continue For
+                    End If
+                    result.Add("秘密情報", FindingSeverity.Error, pair.Key,
+                               sp.Label & "らしき文字列があります: " & MaskSecret(raw),
+                               "実物の値なら削除し、既に公開済みなら無効化・再発行してください。" &
+                               "サンプル値なら example 等の表記に変えてください。")
+                Next
+            Next
+        Next
+    End Sub
+
+    Private Function IsPlaceholder(value As String) As Boolean
+        Dim lower = value.ToLowerInvariant()
+        Return lower.Contains("example") OrElse lower.Contains("sample") OrElse
+               lower.Contains("your_") OrElse lower.Contains("your-") OrElse
+               lower.Contains("xxxx") OrElse lower.Contains("dummy") OrElse
+               lower = "user" OrElse lower = "username" OrElse lower = "ユーザー名"
+    End Function
+
+    ' ---------- 日本語ファイル名 ----------
+
+    Private Sub CheckJapaneseNames(result As InspectionResult)
+        For Each entry In result.Entries
+            If LooksMojibake(entry.FullName) Then
+                result.Add("文字化け", FindingSeverity.Error, entry.FullName,
+                           "ファイル名が既に文字化けしている可能性があります。",
+                           "元のファイル名を確認し、UTF-8で圧縮できるツールで圧縮し直してください。")
+                Continue For
+            End If
+            Dim hasNonAscii = entry.FullName.Any(Function(c) AscW(c) > 127)
+            If hasNonAscii AndAlso entry.HasUtf8NameFlag.HasValue AndAlso
+               Not entry.HasUtf8NameFlag.Value Then
+                result.Add("文字化け", FindingSeverity.Warning, entry.FullName,
+                           "日本語ファイル名ですが、ZIPにUTF-8フラグがありません" &
+                           "(環境によっては文字化けします)。",
+                           "UTF-8で圧縮できるツール(エクスプローラーの圧縮等)で圧縮し直すか、" &
+                           "ファイル名を英数字にしてください。")
+            End If
+        Next
+    End Sub
+
+    Public Function LooksMojibake(name As String) As Boolean
+        If name.Contains(ChrW(&HFFFD)) Then Return True
+        ' Shift_JISをLatin-1等で誤読したときに頻出する並びの簡易判定。
+        Dim hits = 0
+        For Each marker In {"縺", "繧", "繝", "螟", "譁", "蜷", "荳", "逕ｨ"}
+            If name.Contains(marker) Then hits += 1
+        Next
+        Return hits >= 2
+    End Function
+
+    ' ---------- 低レベル読み取り ----------
+
+    Private Function ReadEntryText(entry As ZipArchiveEntry) As String
+        Try
+            Using stream = entry.Open()
+                Using ms As New MemoryStream()
+                    stream.CopyTo(ms)
+                    Dim bytes = ms.ToArray()
+                    ' BOMがあればそれに従い、なければUTF-8として読む(失敗時は置換)。
+                    If bytes.Length >= 3 AndAlso bytes(0) = &HEF AndAlso
+                       bytes(1) = &HBB AndAlso bytes(2) = &HBF Then
+                        Return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3)
+                    End If
+                    If bytes.Length >= 2 AndAlso bytes(0) = &HFF AndAlso bytes(1) = &HFE Then
+                        Return Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2)
+                    End If
+                    Return Encoding.UTF8.GetString(bytes)
+                End Using
+            End Using
+        Catch
+            Return ""
+        End Try
+    End Function
+
+    Private Function ReadExeFileVersion(entry As ZipArchiveEntry) As String
+        Dim tempPath = Path.Combine(Path.GetTempPath(),
+                                    "bzc-" & Guid.NewGuid().ToString("N") & ".exe")
+        Try
+            Using stream = entry.Open()
+                Using fs As New FileStream(tempPath, FileMode.CreateNew, FileAccess.Write)
+                    stream.CopyTo(fs)
+                End Using
+            End Using
+            Dim info = FileVersionInfo.GetVersionInfo(tempPath)
+            Return If(info.FileVersion, "")
+        Catch
+            Return ""
+        Finally
+            Try
+                If File.Exists(tempPath) Then File.Delete(tempPath)
+            Catch
+            End Try
+        End Try
+    End Function
+
+    ' 中央ディレクトリを直接読み、エントリ名ごとのUTF-8フラグ(bit 11)を返す。
+    ' ZipArchiveEntryでは取得できないため。読めなければ空を返す。
+    Public Function ReadUtf8NameFlags(zipPath As String) As Dictionary(Of String, Boolean)
+        Dim flags As New Dictionary(Of String, Boolean)(StringComparer.Ordinal)
+        Try
+            Dim bytes = File.ReadAllBytes(zipPath)
+            If bytes.Length < 22 Then Return flags
+            Dim eocd = -1
+            For i = bytes.Length - 22 To Math.Max(0, bytes.Length - 22 - 65536) Step -1
+                If bytes(i) = &H50 AndAlso bytes(i + 1) = &H4B AndAlso
+                   bytes(i + 2) = &H5 AndAlso bytes(i + 3) = &H6 Then
+                    eocd = i
+                    Exit For
+                End If
+            Next
+            If eocd < 0 Then Return flags
+            Dim count = BitConverter.ToUInt16(bytes, eocd + 10)
+            Dim offset = BitConverter.ToUInt32(bytes, eocd + 16)
+            Dim pos = CInt(offset)
+            For n = 0 To count - 1
+                If pos + 46 > bytes.Length Then Exit For
+                If Not (bytes(pos) = &H50 AndAlso bytes(pos + 1) = &H4B AndAlso
+                        bytes(pos + 2) = &H1 AndAlso bytes(pos + 3) = &H2) Then Exit For
+                Dim generalFlags = BitConverter.ToUInt16(bytes, pos + 8)
+                Dim nameLen = BitConverter.ToUInt16(bytes, pos + 28)
+                Dim extraLen = BitConverter.ToUInt16(bytes, pos + 30)
+                Dim commentLen = BitConverter.ToUInt16(bytes, pos + 32)
+                If pos + 46 + nameLen > bytes.Length Then Exit For
+                Dim nameBytes(nameLen - 1) As Byte
+                Array.Copy(bytes, pos + 46, nameBytes, 0, nameLen)
+                Dim name = Encoding.UTF8.GetString(nameBytes)
+                flags(name) = (generalFlags And &H800) <> 0
+                pos += 46 + nameLen + extraLen + commentLen
+            Next
+        Catch
+            ' フラグが読めなくても点検自体は続ける。
+        End Try
+        Return flags
+    End Function
+End Module
