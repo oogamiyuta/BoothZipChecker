@@ -39,6 +39,8 @@ Public Class ZipEntryInfo
     Public Property Length As Long
     Public Property IsDirectory As Boolean
     Public Property HasUtf8NameFlag As Boolean?
+    ' ZIP仕様の区切りは "/"。 "\" 区切りはツールによって展開結果が変わる。
+    Public Property UsesBackslashSeparator As Boolean
 End Class
 
 Public Class VersionMention
@@ -53,6 +55,11 @@ Public Class InspectionOptions
     Public Property RequiredFilePatterns As New List(Of String)
     ' 混入チェックから除外するパターン(部分一致)。
     Public Property IgnorePatterns As New List(Of String)
+    ' カスタム混入ルール(ワイルドカード * ? 、パス全体かファイル名に一致)。
+    ' 有料版のカテゴリ別プロファイルから渡される。
+    Public Property ForbiddenPatterns As New List(Of String)
+    ' 許容拡張子(例: .png)。空なら制限なし。有料版プロファイルから渡される。
+    Public Property AllowedExtensions As New List(Of String)
 End Class
 
 Public Class InspectionResult

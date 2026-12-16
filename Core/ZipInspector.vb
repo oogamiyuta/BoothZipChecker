@@ -48,7 +48,8 @@ Public Module ZipInspector
                             .Name = entry.Name,
                             .Length = entry.Length,
                             .IsDirectory = entry.FullName.EndsWith("/") OrElse
-                                           entry.FullName.EndsWith("\") OrElse entry.Name = ""}
+                                           entry.FullName.EndsWith("\") OrElse entry.Name = "",
+                            .UsesBackslashSeparator = entry.FullName.Contains("\")}
                         Dim flag As Boolean
                         If utf8Flags.TryGetValue(entry.FullName, flag) Then
                             info.HasUtf8NameFlag = flag
@@ -99,8 +100,10 @@ Public Module ZipInspector
         CheckVersions(result, textContents, exeVersions, options)
         CheckFolderStructure(result)
         CheckContamination(result, options)
+        CheckCustomRules(result, options)
         CheckSecrets(result, textContents)
         CheckJapaneseNames(result)
+        CheckWindowsPaths(result)
         Return result
     End Function
 
@@ -297,7 +300,12 @@ Public Module ZipInspector
 
     ' ---------- 混入 ----------
 
+    ' 重大度の目安: 秘密情報を含みうるもの=エラー、OS/開発生成物や
+    ' 作業ファイルの混入=警告、意図した同梱もありうるもの=情報。
+    ' フォルダ単位の混入(.gitや__MACOSX等)は配下ファイルごとに
+    ' 繰り返さず、フォルダごとに1件だけ報告する。
     Private Sub CheckContamination(result As InspectionResult, options As InspectionOptions)
+        Dim reportedFolders As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
         For Each entry In result.Entries
             Dim path = entry.FullName
             If options.IgnorePatterns.Any(
@@ -308,46 +316,166 @@ Public Module ZipInspector
             Dim segments = path.Split("/"c)
             Dim lowerName = entry.Name.ToLowerInvariant()
 
-            If segments.Any(Function(s) s.Equals(".git", StringComparison.OrdinalIgnoreCase)) Then
-                AddContamination(result, entry, ".git フォルダ(履歴情報)が混入しています。",
-                                 "リポジトリの作業フォルダごと圧縮していないか確認してください。")
-            ElseIf segments.Any(Function(s) s.Equals(".vs", StringComparison.OrdinalIgnoreCase)) Then
-                AddContamination(result, entry, ".vs フォルダ(Visual Studio作業情報)が混入しています。",
-                                 "publish出力や配布用フォルダだけを圧縮してください。")
-            ElseIf segments.Any(Function(s) s.Equals("obj", StringComparison.OrdinalIgnoreCase)) Then
-                AddContamination(result, entry, "obj フォルダ(中間生成物)が混入しています。",
-                                 "ビルド中間生成物は出品物に不要です。配布用フォルダだけを圧縮してください。")
-            ElseIf segments.Any(Function(s) s.Equals("bin", StringComparison.OrdinalIgnoreCase)) AndAlso
-                   Not entry.IsDirectory Then
-                result.Add("混入", FindingSeverity.Info, path,
-                           "bin フォルダ配下のファイルが入っています。",
-                           "意図した同梱なら問題ありません。開発用ビルド出力の混入でないか確認してください。")
-            ElseIf lowerName.EndsWith(".pdb") Then
+            Dim folderRule = FolderContaminationRule(segments)
+            If folderRule IsNot Nothing Then
+                Dim folderPath = String.Join("/", segments.Take(folderRule.Item1 + 1))
+                If reportedFolders.Add(folderPath) Then
+                    result.Add("混入", folderRule.Item3, folderPath & "/",
+                               folderRule.Item2,
+                               "配布用フォルダだけを圧縮し直してください。" &
+                               "意図した同梱なら、除外パターンで対象外にできます。")
+                End If
+                Continue For
+            End If
+
+            If lowerName.EndsWith(".pdb") Then
                 AddContamination(result, entry, "PDBファイル(デバッグ情報)が混入しています。",
                                  "通常は出品物に不要です。publish時に除外してください。")
             ElseIf lowerName.EndsWith(".user") OrElse lowerName.EndsWith(".suo") Then
                 AddContamination(result, entry, "個人設定ファイル(" & entry.Name & ")が混入しています。",
                                  "開発者個人の設定です。除外して圧縮し直してください。")
-            ElseIf lowerName = ".env" OrElse lowerName.EndsWith(".pfx") OrElse
-                   lowerName.EndsWith(".key") OrElse lowerName = "id_rsa" Then
+            ElseIf lowerName = ".env" OrElse
+                   (lowerName.StartsWith(".env.") AndAlso Not lowerName.EndsWith(".example") AndAlso
+                    Not lowerName.EndsWith(".sample")) OrElse
+                   lowerName.EndsWith(".pfx") OrElse lowerName.EndsWith(".key") OrElse
+                   lowerName.EndsWith(".pem") OrElse lowerName = "id_rsa" OrElse
+                   lowerName = "id_ed25519" OrElse lowerName = "credentials.json" Then
                 result.Add("混入", FindingSeverity.Error, path,
                            "秘密情報を含みうるファイル(" & entry.Name & ")が混入しています。",
                            "直ちに除外してください。既に公開した場合は鍵・パスワードの変更も検討してください。")
-            ElseIf lowerName = "thumbs.db" OrElse lowerName = "desktop.ini" OrElse
-                   lowerName = ".ds_store" Then
+            ElseIf lowerName = "thumbs.db" OrElse lowerName = "ehthumbs.db" OrElse
+                   lowerName = "desktop.ini" OrElse lowerName = ".ds_store" OrElse
+                   lowerName = ".localized" OrElse lowerName = "icon" & ChrW(13) Then
                 AddContamination(result, entry, "OSの自動生成ファイル(" & entry.Name & ")が混入しています。",
                                  "除外して圧縮し直してください。")
+            ElseIf lowerName.StartsWith("._") AndAlso lowerName.Length > 2 Then
+                AddContamination(result, entry,
+                                 "macOSのリソースフォーク(._で始まるファイル)が混入しています。",
+                                 "Macで圧縮したときに自動生成されます。除外して圧縮し直してください。")
             ElseIf lowerName = "appsettings.development.json" Then
                 AddContamination(result, entry, "開発用設定ファイルが混入しています。",
                                  "接続先や鍵が書かれていないか確認し、原則除外してください。")
+            ElseIf lowerName.EndsWith(".tmp") OrElse lowerName.EndsWith(".temp") OrElse
+                   lowerName.EndsWith(".bak") OrElse lowerName.EndsWith(".orig") OrElse
+                   lowerName.EndsWith("~") OrElse lowerName.StartsWith("~$") OrElse
+                   lowerName.StartsWith(".#") Then
+                AddContamination(result, entry, "一時ファイル/バックアップファイル(" & entry.Name & ")が混入しています。",
+                                 "作業中の残骸でないか確認し、不要なら除外してください。")
+            ElseIf Not entry.IsDirectory AndAlso IsNestedArchiveName(lowerName) Then
+                result.Add("混入", FindingSeverity.Info, path,
+                           "ZIPの中に圧縮ファイル(" & entry.Name & ")が入れ子になっています。",
+                           "意図した同梱(素材パック等)なら問題ありません。" &
+                           "旧版ZIPの入れ忘れでないか確認してください。")
+            ElseIf Not entry.IsDirectory AndAlso entry.Length = 0 AndAlso
+                   lowerName <> ".gitkeep" AndAlso lowerName <> ".keep" Then
+                result.Add("混入", FindingSeverity.Warning, path,
+                           "0バイトのファイルが入っています。",
+                           "中身の入れ忘れや書き出し失敗でないか確認してください。" &
+                           "意図した空ファイルならREADMEに理由を書いてください。")
             End If
         Next
     End Sub
+
+    ' フォルダ名で判定する混入ルール。(セグメント位置, メッセージ, 重大度)
+    Private Function FolderContaminationRule(segments As String()) As Tuple(Of Integer, String, FindingSeverity)
+        For i = 0 To segments.Length - 1
+            Dim seg = segments(i)
+            Dim msg As String = Nothing
+            Dim severity = FindingSeverity.Warning
+            If seg.Equals("__MACOSX", StringComparison.OrdinalIgnoreCase) Then
+                msg = "__MACOSXフォルダ(macOSの自動生成)が混入しています。"
+            ElseIf seg.Equals(".git", StringComparison.OrdinalIgnoreCase) Then
+                msg = ".git フォルダ(履歴情報)が混入しています。"
+            ElseIf seg.Equals(".svn", StringComparison.OrdinalIgnoreCase) OrElse
+                   seg.Equals(".hg", StringComparison.OrdinalIgnoreCase) Then
+                msg = seg & " フォルダ(バージョン管理情報)が混入しています。"
+            ElseIf seg.Equals(".vs", StringComparison.OrdinalIgnoreCase) OrElse
+                   seg.Equals(".idea", StringComparison.OrdinalIgnoreCase) Then
+                msg = seg & " フォルダ(開発環境の作業情報)が混入しています。"
+            ElseIf seg.Equals("obj", StringComparison.OrdinalIgnoreCase) Then
+                msg = "obj フォルダ(中間生成物)が混入しています。"
+            ElseIf seg.Equals("__pycache__", StringComparison.OrdinalIgnoreCase) Then
+                msg = "__pycache__ フォルダ(Pythonのキャッシュ)が混入しています。"
+            ElseIf seg.Equals(".Spotlight-V100", StringComparison.OrdinalIgnoreCase) OrElse
+                   seg.Equals(".Trashes", StringComparison.OrdinalIgnoreCase) OrElse
+                   seg.Equals(".fseventsd", StringComparison.OrdinalIgnoreCase) OrElse
+                   seg.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) OrElse
+                   seg.Equals("$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase) Then
+                msg = seg & " フォルダ(OSの管理情報)が混入しています。"
+            ElseIf seg.Equals("node_modules", StringComparison.OrdinalIgnoreCase) Then
+                msg = "node_modules フォルダが入っています。意図した同梱か確認してください。"
+                severity = FindingSeverity.Info
+            ElseIf seg.Equals("bin", StringComparison.OrdinalIgnoreCase) AndAlso
+                   i < segments.Length - 1 Then
+                msg = "bin フォルダ配下のファイルが入っています。開発用ビルド出力の混入でないか確認してください。"
+                severity = FindingSeverity.Info
+            End If
+            If msg IsNot Nothing Then
+                Return Tuple.Create(i, msg, severity)
+            End If
+        Next
+        Return Nothing
+    End Function
+
+    Private Function IsNestedArchiveName(lowerName As String) As Boolean
+        Return lowerName.EndsWith(".zip") OrElse lowerName.EndsWith(".rar") OrElse
+               lowerName.EndsWith(".7z") OrElse lowerName.EndsWith(".tar") OrElse
+               lowerName.EndsWith(".tar.gz") OrElse lowerName.EndsWith(".tgz") OrElse
+               lowerName.EndsWith(".lzh")
+    End Function
 
     Private Sub AddContamination(result As InspectionResult, entry As ZipEntryInfo,
                                  message As String, suggestion As String)
         result.Add("混入", FindingSeverity.Warning, entry.FullName, message, suggestion)
     End Sub
+
+    ' ---------- カスタムルール(有料版プロファイルから) ----------
+
+    Private Sub CheckCustomRules(result As InspectionResult, options As InspectionOptions)
+        Dim forbidden = options.ForbiddenPatterns.
+            Where(Function(p) Not String.IsNullOrWhiteSpace(p)).
+            Select(Function(p) p.Trim()).ToList()
+        Dim allowed = options.AllowedExtensions.
+            Where(Function(p) Not String.IsNullOrWhiteSpace(p)).
+            Select(Function(p) NormalizeExtension(p)).ToList()
+        If forbidden.Count = 0 AndAlso allowed.Count = 0 Then Return
+
+        For Each entry In result.Entries.Where(Function(e) Not e.IsDirectory)
+            For Each pattern In forbidden
+                If GlobMatch(pattern, entry.FullName) OrElse GlobMatch(pattern, entry.Name) Then
+                    result.Add("カスタムルール", FindingSeverity.Warning, entry.FullName,
+                               "プロファイルの禁止パターン「" & pattern & "」に一致します。",
+                               "意図した同梱でなければ除外してください。" &
+                               "必要なファイルならプロファイルのルールを見直してください。")
+                    Exit For
+                End If
+            Next
+            If allowed.Count > 0 Then
+                Dim ext = NormalizeExtension(Path.GetExtension(entry.Name))
+                If Not allowed.Contains(ext) Then
+                    result.Add("カスタムルール", FindingSeverity.Warning, entry.FullName,
+                               "プロファイルの許容拡張子にない形式(" &
+                               If(ext = "", "拡張子なし", ext) & ")のファイルです。",
+                               "作業ファイルの混入でないか確認し、必要な形式なら" &
+                               "プロファイルの許容拡張子へ追加してください。")
+                End If
+            End If
+        Next
+    End Sub
+
+    Private Function NormalizeExtension(value As String) As String
+        Dim v = value.Trim().ToLowerInvariant()
+        If v <> "" AndAlso Not v.StartsWith(".") Then v = "." & v
+        Return v
+    End Function
+
+    ' * は任意の文字列(/を含む)、? は任意の1文字。大文字小文字を区別しない。
+    Public Function GlobMatch(pattern As String, value As String) As Boolean
+        Dim regexText = "^" & Regex.Escape(pattern).
+            Replace("\*", ".*").Replace("\?", ".") & "$"
+        Return Regex.IsMatch(value, regexText,
+                             RegexOptions.IgnoreCase Or RegexOptions.Singleline)
+    End Function
 
     ' ---------- 秘密らしき文字列(値はマスク) ----------
 
@@ -439,6 +567,101 @@ Public Module ZipInspector
                            "(環境によっては文字化けします)。",
                            "UTF-8で圧縮できるツール(エクスプローラーの圧縮等)で圧縮し直すか、" &
                            "ファイル名を英数字にしてください。")
+            End If
+        Next
+    End Sub
+
+    ' ---------- Windowsで解凍できないパス ----------
+
+    Private ReadOnly ReservedNames As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
+
+    Public Function IsWindowsReservedName(segment As String) As Boolean
+        Dim baseName = segment.Split("."c)(0).Trim()
+        Return ReservedNames.Contains(baseName)
+    End Function
+
+    Private Sub CheckWindowsPaths(result As InspectionResult)
+        Dim seen As New Dictionary(Of String, String)(StringComparer.OrdinalIgnoreCase)
+        For Each entry In result.Entries
+            Dim path = entry.FullName
+            Dim trimmedPath = path.TrimEnd("/"c)
+            Dim segments = trimmedPath.Split("/"c)
+
+            If path.StartsWith("/") OrElse Regex.IsMatch(path, "^[A-Za-z]:") Then
+                result.Add("パス", FindingSeverity.Error, path,
+                           "絶対パスで収録されています。展開先によっては開けません。",
+                           "相対パスになるよう、商品フォルダの中身から圧縮し直してください。")
+            End If
+            If segments.Any(Function(seg) seg = "..") Then
+                result.Add("パス", FindingSeverity.Error, path,
+                           "「..」を含むパスです。展開時にフォルダの外へ出る危険があります。",
+                           "商品フォルダの中だけを圧縮し直してください。")
+            End If
+            If entry.UsesBackslashSeparator Then
+                result.Add("パス", FindingSeverity.Warning, path,
+                           "区切りに「\」が使われています。ツールによっては" &
+                           "フォルダではなく名前の一部として展開されます。",
+                           "ZIP標準の「/」区切りで圧縮できるツールで圧縮し直してください。")
+            End If
+            If trimmedPath.Contains("//") Then
+                result.Add("パス", FindingSeverity.Warning, path,
+                           "パスに空の階層(//)が含まれています。",
+                           "圧縮し直して、階層が正しいか確認してください。")
+            End If
+            If trimmedPath.Length > 240 Then
+                result.Add("パス", FindingSeverity.Warning, path,
+                           "パスが長すぎます(" & trimmedPath.Length & "文字)。" &
+                           "展開先の深さによってはWindowsで開けなくなります。",
+                           "フォルダ階層を浅くするか、名前を短くしてください。")
+            End If
+
+            For Each segment In segments
+                If segment = "" Then Continue For
+                If IsWindowsReservedName(segment) Then
+                    result.Add("パス", FindingSeverity.Error, path,
+                               "Windowsの予約名「" & segment & "」が使われています。" &
+                               "Windowsではその名前のファイルを作れません。",
+                               "予約名(CON/PRN/AUX/NUL/COM1-9/LPT1-9)を避けた名前に変えてください。")
+                End If
+                If segment.EndsWith(" ") OrElse segment.EndsWith(".") Then
+                    result.Add("パス", FindingSeverity.Warning, path,
+                               "名前の末尾に空白またはピリオドがあります(「" & segment & "」)。" &
+                               "Windowsでは末尾が切り捨てられ、別ファイルと衝突することがあります。",
+                               "末尾の空白・ピリオドを取り除いて圧縮し直してください。")
+                End If
+                If segment.Length > 255 Then
+                    result.Add("パス", FindingSeverity.Error, path,
+                               "1階層の名前が長すぎます(" & segment.Length & "文字)。",
+                               "255文字以内に短くしてください。")
+                End If
+                Dim invalid = segment.Where(
+                    Function(c) "<>:""|?*".Contains(c) OrElse AscW(c) < 32).ToList()
+                If invalid.Count > 0 Then
+                    result.Add("パス", FindingSeverity.Error, path,
+                               "Windowsで使えない文字が含まれています(「" & segment & "」)。",
+                               "< > : "" | ? * と制御文字を避けた名前に変えてください。")
+                End If
+            Next
+
+            ' 大文字小文字だけが違う重複と、完全な重複。
+            Dim existing As String = Nothing
+            If seen.TryGetValue(trimmedPath, existing) Then
+                If existing = trimmedPath Then
+                    result.Add("パス", FindingSeverity.Warning, path,
+                               "同じパスが複数回収録されています。",
+                               "どちらが正しいか確認し、1件だけ残して圧縮し直してください。")
+                Else
+                    result.Add("パス", FindingSeverity.Error, path,
+                               "大文字小文字だけが違う名前が重複しています(「" & existing &
+                               "」と「" & trimmedPath & "」)。" &
+                               "Windowsでは同じファイルとして上書きされます。",
+                               "どちらかの名前を変えて圧縮し直してください。")
+                End If
+            Else
+                seen(trimmedPath) = trimmedPath
             End If
         Next
     End Sub
