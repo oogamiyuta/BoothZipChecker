@@ -26,6 +26,9 @@ Public Module SelfTestRunner
         TestBrokenZip(outputDir)
         TestReportsAndHelpers(outputDir)
         TestOptions(outputDir)
+        TestContaminationSeverity(outputDir)
+        TestWindowsPaths(outputDir)
+        TestCustomRules(outputDir)
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -263,5 +266,147 @@ Public Module SelfTestRunner
         Check("除外パターンが効く",
               Not result.Findings.Any(Function(f) f.Message.Contains("PDB")),
               String.Join(";", result.Findings.Select(Function(f) f.Message)))
+    End Sub
+
+    Private Sub TestContaminationSeverity(outputDir As String)
+        Dim zip = MakeZip(outputDir, "MacDirty.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"__MACOSX/SampleTool/._README.txt", "dummy"},
+            {"__MACOSX/SampleTool/._LICENSE.txt", "dummy"},
+            {"SampleTool/.DS_Store", "dummy"},
+            {"SampleTool/._data.bin", "dummy"},
+            {"SampleTool/empty.dat", ""},
+            {"SampleTool/old_version.zip", "dummy-not-a-zip"},
+            {"SampleTool/memo.txt~", "dummy"},
+            {"SampleTool/.git/objects/aa/bb", "dummy"},
+            {"SampleTool/.git/objects/cc/dd", "dummy"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("__MACOSX混入を警告",
+              result.Findings.Any(Function(f) f.Message.Contains("__MACOSX") AndAlso
+                                              f.Severity = FindingSeverity.Warning),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("__MACOSXはフォルダ単位で1件",
+              result.Findings.Where(Function(f) f.Message.Contains("__MACOSX")).Count() = 1,
+              "macosx findings=" &
+              result.Findings.Where(Function(f) f.Message.Contains("__MACOSX")).Count())
+        Check(".DS_Store混入を検出",
+              result.Findings.Any(Function(f) f.Target.EndsWith(".DS_Store")),
+              String.Join(";", result.Findings.Select(Function(f) f.Target)))
+        Check("._リソースフォークを検出",
+              result.Findings.Any(Function(f) f.Message.Contains("リソースフォーク")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("0バイトファイルを警告",
+              result.Findings.Any(Function(f) f.Message.Contains("0バイト") AndAlso
+                                              f.Severity = FindingSeverity.Warning),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("入れ子ZIPを情報",
+              result.Findings.Any(Function(f) f.Message.Contains("入れ子") AndAlso
+                                              f.Severity = FindingSeverity.Info),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("一時ファイルを検出",
+              result.Findings.Any(Function(f) f.Message.Contains("一時ファイル")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check(".gitはフォルダ単位で1件",
+              result.Findings.Where(Function(f) f.Message.Contains(".git フォルダ")).Count() = 1,
+              "git findings=" &
+              result.Findings.Where(Function(f) f.Message.Contains(".git フォルダ")).Count())
+    End Sub
+
+    Private Sub TestWindowsPaths(outputDir As String)
+        Dim longSegment = New String("a"c, 100)
+        Dim zip = MakeZip(outputDir, "BadPaths.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/CON.txt", "dummy"},
+            {"SampleTool/name. .txt", "dummy"},
+            {"SampleTool/trailing.", "dummy"},
+            {"SampleTool/Data.dat", "dummy"},
+            {"SampleTool/data.DAT", "dummy"},
+            {"SampleTool/same.txt", "dummy1"},
+            {"SampleTool/bad<name>.txt", "dummy"},
+            {"SampleTool/" & longSegment & "/" & longSegment & "/" & longSegment & ".txt", "dummy"}})
+        ' 完全重複はDictionaryで作れないため別ZIPで確認する。
+        Dim result = ZipInspector.Inspect(zip)
+        Check("予約名CONをエラー",
+              result.Findings.Any(Function(f) f.Message.Contains("予約名") AndAlso
+                                              f.Severity = FindingSeverity.Error),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("末尾ピリオドを警告",
+              result.Findings.Any(Function(f) f.Message.Contains("末尾に空白またはピリオド")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("大文字小文字だけ違う重複をエラー",
+              result.Findings.Any(Function(f) f.Message.Contains("大文字小文字だけが違う") AndAlso
+                                              f.Severity = FindingSeverity.Error),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("使用不可文字をエラー",
+              result.Findings.Any(Function(f) f.Message.Contains("使えない文字")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("長すぎるパスを警告",
+              result.Findings.Any(Function(f) f.Message.Contains("パスが長すぎます")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("予約名判定ヘルパー",
+              ZipInspector.IsWindowsReservedName("nul") AndAlso
+              ZipInspector.IsWindowsReservedName("COM1.txt") AndAlso
+              Not ZipInspector.IsWindowsReservedName("console.txt"),
+              "reserved names")
+
+        Dim dupPath = Path.Combine(outputDir, "DupPaths.zip")
+        If File.Exists(dupPath) Then File.Delete(dupPath)
+        Using fs As New FileStream(dupPath, FileMode.CreateNew)
+            Using archive As New ZipArchive(fs, ZipArchiveMode.Create, False, Encoding.UTF8)
+                For Each entryName In {"SampleTool/README.txt", "SampleTool/README.txt",
+                                       "../outside.txt", "SampleTool\win.txt"}
+                    Dim entry = archive.CreateEntry(entryName)
+                    Using writer As New StreamWriter(entry.Open(), New UTF8Encoding(False))
+                        writer.Write("dummy")
+                    End Using
+                Next
+            End Using
+        End Using
+        Dim dup = ZipInspector.Inspect(dupPath)
+        Check("完全重複パスを警告",
+              dup.Findings.Any(Function(f) f.Message.Contains("同じパスが複数回")),
+              String.Join(";", dup.Findings.Select(Function(f) f.Message)))
+        Check("..を含むパスをエラー",
+              dup.Findings.Any(Function(f) f.Message.Contains("フォルダの外") AndAlso
+                                           f.Severity = FindingSeverity.Error),
+              String.Join(";", dup.Findings.Select(Function(f) f.Message)))
+        Check("バックスラッシュ区切りを警告",
+              dup.Findings.Any(Function(f) f.Message.Contains("区切りに")),
+              String.Join(";", dup.Findings.Select(Function(f) f.Message)))
+    End Sub
+
+    Private Sub TestCustomRules(outputDir As String)
+        Dim zip = MakeZip(outputDir, "CustomRules.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/workメモ.txt", "dummy"},
+            {"SampleTool/image.psd", "dummy"},
+            {"SampleTool/image.png", "dummy"}})
+        Dim options As New InspectionOptions()
+        options.ForbiddenPatterns.Add("*メモ*")
+        options.AllowedExtensions.AddRange({".txt", "png"})
+        Dim result = ZipInspector.Inspect(zip, options)
+        Check("カスタム禁止パターンを検出",
+              result.Findings.Any(Function(f) f.Category = "カスタムルール" AndAlso
+                                              f.Message.Contains("禁止パターン")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("許容外拡張子を検出",
+              result.Findings.Any(Function(f) f.Message.Contains("許容拡張子") AndAlso
+                                              f.Target.EndsWith(".psd")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("許容拡張子は誤検出しない",
+              Not result.Findings.Any(Function(f) f.Message.Contains("許容拡張子") AndAlso
+                                                  f.Target.EndsWith(".png")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("ワイルドカード照合",
+              ZipInspector.GlobMatch("*.pdb", "a/b.pdb") AndAlso
+              ZipInspector.GlobMatch("data?.csv", "data1.csv") AndAlso
+              Not ZipInspector.GlobMatch("*.pdb", "a/b.dll"),
+              "glob match")
     End Sub
 End Module
