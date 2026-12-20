@@ -29,6 +29,7 @@ Public Module SelfTestRunner
         TestContaminationSeverity(outputDir)
         TestWindowsPaths(outputDir)
         TestCustomRules(outputDir)
+        TestZipCompare(outputDir)
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -408,5 +409,136 @@ Public Module SelfTestRunner
               ZipInspector.GlobMatch("data?.csv", "data1.csv") AndAlso
               Not ZipInspector.GlobMatch("*.pdb", "a/b.dll"),
               "glob match")
+    End Sub
+    Private Sub TestZipCompare(outputDir As String)
+        ' 旧版(左)と新版(右)。最上位フォルダ名だけが版数で違う。
+        Dim leftZip = MakeZip(outputDir, "CompareOld_v1.0.0.zip", New Dictionary(Of String, String) From {
+            {"SampleTool_v1.0.0/README.txt", "説明"},
+            {"SampleTool_v1.0.0/tool.exe", "MZ-old"},
+            {"SampleTool_v1.0.0/only_old.txt", "旧版だけ"},
+            {"SampleTool_v1.0.0/data/config.txt", "mode=aaaa"},
+            {"SampleTool_v1.0.0/sub/keep.dat", "keep"}})
+        Dim rightZip = MakeZip(outputDir, "CompareNew_v1.2.0.zip", New Dictionary(Of String, String) From {
+            {"SampleTool_v1.2.0/README.txt", "説明"},
+            {"SampleTool_v1.2.0/tool.exe", "MZ-new-version-longer"},
+            {"SampleTool_v1.2.0/only_new.txt", "新版だけ"},
+            {"SampleTool_v1.2.0/data/config.txt", "mode=bbbb"},
+            {"SampleTool_v1.2.0/sub/keep.dat", "keep"}})
+
+        ' 展開していないことの確認用に、比較前後のファイル一覧と
+        ' ZIP自体のサイズ・更新日時を控える。
+        Dim filesBefore = Directory.GetFiles(outputDir).
+            Select(Function(f) Path.GetFileName(f)).OrderBy(Function(f) f).ToList()
+        Dim dirsBefore = Directory.GetDirectories(outputDir).
+            Select(Function(d) Path.GetFileName(d)).OrderBy(Function(d) d).ToList()
+        Dim leftInfoBefore = New FileInfo(leftZip)
+        Dim leftLengthBefore = leftInfoBefore.Length
+        Dim leftWriteBefore = leftInfoBefore.LastWriteTimeUtc
+
+        Dim result = ZipComparer.Compare(leftZip, rightZip,
+                                         New CompareOptions With {.StripTopFolder = True})
+        Check("版違い: 接頭辞除去で最上位フォルダ名を記録",
+              result.LeftStrippedPrefix = "SampleTool_v1.0.0" AndAlso
+              result.RightStrippedPrefix = "SampleTool_v1.2.0",
+              result.LeftStrippedPrefix & " / " & result.RightStrippedPrefix)
+        Check("版違い: 左だけにあるファイルを検出",
+              result.OnlyInLeftCount = 1 AndAlso
+              result.Diffs.Any(Function(d) d.Kind = CompareDiffKind.OnlyInLeft AndAlso
+                                           d.RelativePath = "only_old.txt"),
+              String.Join(";", result.Diffs.Select(Function(d) d.KindLabel & ":" & d.RelativePath)))
+        Check("版違い: 右だけにあるファイルを検出",
+              result.OnlyInRightCount = 1 AndAlso
+              result.Diffs.Any(Function(d) d.Kind = CompareDiffKind.OnlyInRight AndAlso
+                                           d.RelativePath = "only_new.txt"),
+              String.Join(";", result.Diffs.Select(Function(d) d.KindLabel & ":" & d.RelativePath)))
+        Check("版違い: サイズ変更と差分バイト数を検出",
+              result.SizeChangedCount = 1 AndAlso
+              result.Diffs.Any(Function(d) d.Kind = CompareDiffKind.SizeChanged AndAlso
+                                           d.RelativePath = "tool.exe" AndAlso
+                                           d.SizeDelta.HasValue AndAlso d.SizeDelta.Value > 0),
+              String.Join(";", result.Diffs.Select(Function(d) d.KindLabel & ":" & d.RelativePath)))
+        Check("版違い: サイズ同じ・内容変更(CRC)を検出",
+              result.ContentChangedSameSizeCount = 1 AndAlso
+              result.Diffs.Any(Function(d) d.Kind = CompareDiffKind.ContentChangedSameSize AndAlso
+                                           d.RelativePath = "data/config.txt" AndAlso
+                                           d.SizeDelta.GetValueOrDefault() = 0),
+              String.Join(";", result.Diffs.Select(Function(d) d.KindLabel & ":" & d.RelativePath)))
+        Check("版違い: 同じファイルは差分に入れない",
+              result.SameCount = 2 AndAlso
+              Not result.Diffs.Any(Function(d) d.RelativePath = "README.txt" OrElse
+                                               d.RelativePath = "sub/keep.dat"),
+              "same=" & result.SameCount)
+
+        ' 接頭辞除去OFFでは最上位フォルダ名の違いで全件が片方だけになる。
+        Dim noStrip = ZipComparer.Compare(leftZip, rightZip,
+                                          New CompareOptions With {.StripTopFolder = False})
+        Check("版違い: 接頭辞除去OFFではパスそのままで比較",
+              noStrip.LeftStrippedPrefix = "" AndAlso noStrip.RightStrippedPrefix = "" AndAlso
+              noStrip.OnlyInLeftCount = 5 AndAlso noStrip.OnlyInRightCount = 5 AndAlso
+              noStrip.SizeChangedCount = 0 AndAlso noStrip.SameCount = 0,
+              "leftOnly=" & noStrip.OnlyInLeftCount & " rightOnly=" & noStrip.OnlyInRightCount)
+
+        ' 同じZIP同士は差分なし。
+        Dim selfCompare = ZipComparer.Compare(leftZip, leftZip)
+        Check("版違い: 同じZIP同士は差分0件",
+              selfCompare.Diffs.Count = 0 AndAlso selfCompare.SameCount = 5,
+              "diffs=" & selfCompare.Diffs.Count & " same=" & selfCompare.SameCount)
+
+        ' ルート直下のファイルは接頭辞除去の対象にならない。
+        Dim rootLeft = MakeZip(outputDir, "CompareRootLeft.zip", New Dictionary(Of String, String) From {
+            {"README.txt", "説明"},
+            {"tool.exe", "MZ-old"}})
+        Dim rootRight = MakeZip(outputDir, "CompareRootRight.zip", New Dictionary(Of String, String) From {
+            {"readme.txt", "説明"},
+            {"tool.exe", "MZ-new-longer"},
+            {"added.txt", "追加"}})
+        Dim rootResult = ZipComparer.Compare(rootLeft, rootRight)
+        Check("版違い: ルート直下は除去せず大文字小文字を区別しない",
+              rootResult.LeftStrippedPrefix = "" AndAlso rootResult.RightStrippedPrefix = "" AndAlso
+              rootResult.SameCount = 1 AndAlso rootResult.SizeChangedCount = 1 AndAlso
+              rootResult.OnlyInRightCount = 1,
+              "same=" & rootResult.SameCount & " size=" & rootResult.SizeChangedCount &
+              " rightOnly=" & rootResult.OnlyInRightCount)
+
+        ' 壊れたZIP・存在しないZIPはFatalErrorで返し、差分は作らない。
+        Dim brokenCompare = ZipComparer.Compare(leftZip, Path.Combine(outputDir, "Broken.zip"))
+        Check("版違い: 壊れたZIPはエラー",
+              brokenCompare.FatalError <> "" AndAlso brokenCompare.Diffs.Count = 0,
+              brokenCompare.FatalError)
+        Dim missingCompare = ZipComparer.Compare(Path.Combine(outputDir, "存在しない.zip"), rightZip)
+        Check("版違い: 存在しないZIPはエラー",
+              missingCompare.FatalError <> "" AndAlso missingCompare.Diffs.Count = 0,
+              missingCompare.FatalError)
+
+        ' レポートに差分と判定方法が入る。
+        Dim compareText = ReportWriter.BuildCompareTextReport(result)
+        Check("版違い: テキストレポートに差分一覧",
+              compareText.Contains("only_old.txt") AndAlso compareText.Contains("only_new.txt") AndAlso
+              compareText.Contains("サイズ変更") AndAlso compareText.Contains("展開せず"),
+              "compare text report")
+        Dim compareCsv = ReportWriter.BuildCompareCsvReport(result)
+        Check("版違い: CSVレポートにヘッダーと行",
+              compareCsv.StartsWith("左ZIP,右ZIP,") AndAlso
+              compareCsv.Contains("only_old.txt") AndAlso compareCsv.Contains("tool.exe"),
+              "compare csv report")
+        Check("版違い: 無料版ゲートで使える", EditionGate.CanCompareTwoZips, "edition gate")
+
+        ' 比較でZIPを展開していないこと: 出力フォルダに新しい
+        ' ファイル/フォルダが増えず、ZIP自体も変わっていない。
+        Dim filesAfter = Directory.GetFiles(outputDir).
+            Select(Function(f) Path.GetFileName(f)).OrderBy(Function(f) f).ToList()
+        Dim dirsAfter = Directory.GetDirectories(outputDir).
+            Select(Function(d) Path.GetFileName(d)).OrderBy(Function(d) d).ToList()
+        Dim expectedFiles = filesBefore.
+            Concat({"CompareRootLeft.zip", "CompareRootRight.zip"}).
+            OrderBy(Function(f) f).ToList()
+        Dim leftInfoAfter = New FileInfo(leftZip)
+        Check("版違い: ZIPを展開せず読み取り専用",
+              filesAfter.SequenceEqual(expectedFiles) AndAlso
+              dirsAfter.SequenceEqual(dirsBefore) AndAlso
+              leftInfoAfter.Length = leftLengthBefore AndAlso
+              leftInfoAfter.LastWriteTimeUtc = leftWriteBefore,
+              "files=" & String.Join(",", filesAfter) &
+              " dirs=" & String.Join(",", dirsAfter))
     End Sub
 End Module

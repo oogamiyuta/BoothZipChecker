@@ -1,7 +1,9 @@
 ' 無料版/有料版の出し分け(無料版ビルド)。
-' 無料版: ZIP1件の基本点検とレポート(CSV/テキスト書き出し)。
+' 無料版: ZIP1件の基本点検、2つのZIPの版違い点検(手動で選んだ
+' 旧版/新版・無料版/有料版の比較)とレポート(CSV/テキスト書き出し)。
 ' 有料版(BOOTHで販売予定): 商品別プリセット、複数ZIP一括、
-' 前回との差分比較、点検履歴、BOOTH説明文へ貼れる同梱物一覧生成。
+' 前回との差分比較(点検履歴からの自動比較)、点検履歴、
+' BOOTH説明文へ貼れる同梱物一覧生成。
 ' 有料版の実装はこのリポジトリには含まれず、無料版では案内表示のみ行う。
 ' 版はビルドで固定され、実行時の切替はない。
 
@@ -38,6 +40,14 @@ Public Module EditionGate
     End Property
 
     Public ReadOnly Property CanExportReport As Boolean
+        Get
+            Return True
+        End Get
+    End Property
+
+    ' 2つのZIPを手動で選ぶ版違い点検は無料版でも使える。
+    ' 有料版の「前回との差分比較」は履歴からの自動比較を指す。
+    Public ReadOnly Property CanCompareTwoZips As Boolean
         Get
             Return True
         End Get
