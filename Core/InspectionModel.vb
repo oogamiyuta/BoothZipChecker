@@ -70,6 +70,8 @@ Public Class InspectionResult
     Public Property Findings As New List(Of Finding)
     Public Property Versions As New List(Of VersionMention)
     Public Property FatalError As String = ""
+    ' 展開テスト(読み取りテスト)の結果。ZipInspectorがZipReadTesterで埋める。
+    Public Property ReadTest As ZipReadTestResult
 
     Public ReadOnly Property ErrorCount As Integer
         Get
@@ -201,6 +203,55 @@ Public Class ZipCompareResult
     Public ReadOnly Property ContentChangedSameSizeCount As Integer
         Get
             Return Diffs.Where(Function(d) d.Kind = CompareDiffKind.ContentChangedSameSize).Count()
+        End Get
+    End Property
+End Class
+' ---------- 展開テスト(読み取りテスト) ----------
+
+Public Class ReadTestEntryResult
+    Public Property FullName As String = ""
+    ' ZIPに記録された展開後サイズ。
+    Public Property Length As Long
+    ' 実際に最後まで読み取れたバイト数。
+    Public Property BytesRead As Long
+    ' 実際に読み取ったデータから計算したCRC32。
+    Public Property Crc32 As UInteger
+    ' ZIPに記録されたCRC32。
+    Public Property ExpectedCrc32 As UInteger
+    Public Property Success As Boolean
+    ' 失敗理由(CRC不一致、読み取り量不一致、例外メッセージ)。
+    Public Property ErrorMessage As String = ""
+End Class
+
+Public Class ZipReadTestResult
+    Public Property ZipPath As String = ""
+    Public Property ZipFileName As String = ""
+    Public Property TestedAt As DateTime = DateTime.Now
+    ' ファイルエントリだけ(フォルダエントリは含まない)。
+    Public Property Entries As New List(Of ReadTestEntryResult)
+    Public Property FatalError As String = ""
+
+    Public ReadOnly Property TotalCount As Integer
+        Get
+            Return Entries.Count
+        End Get
+    End Property
+
+    Public ReadOnly Property PassedCount As Integer
+        Get
+            Return Entries.Where(Function(e) e.Success).Count()
+        End Get
+    End Property
+
+    Public ReadOnly Property FailedCount As Integer
+        Get
+            Return Entries.Where(Function(e) Not e.Success).Count()
+        End Get
+    End Property
+
+    Public ReadOnly Property AllPassed As Boolean
+        Get
+            Return FatalError = "" AndAlso FailedCount = 0
         End Get
     End Property
 End Class

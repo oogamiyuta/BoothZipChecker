@@ -88,12 +88,16 @@ Public Module ZipInspector
             Return result
         End Try
 
+        result.ReadTest = ZipReadTester.Test(zipPath)
+
         If result.FileCount = 0 Then
             result.Add("構成", FindingSeverity.Error, result.ZipFileName,
                        "ファイルが1件も入っていません。",
                        "出品物一式を入れて圧縮し直してください。")
             Return result
         End If
+
+        CheckReadTest(result)
 
         CheckDocuments(result)
         CheckRequiredFiles(result, options)
@@ -106,6 +110,36 @@ Public Module ZipInspector
         CheckWindowsPaths(result)
         Return result
     End Function
+
+    ' ---------- 展開テスト(読み取りテスト) ----------
+
+    ' 全エントリを実際に最後まで読み取り、CRC不一致や途中で
+    ' 壊れているファイルを名指しでエラーにする。読み取り専用のため
+    ' 対象ZIPや展開先へは書き込まない(ZipReadTester参照)。
+    Private Sub CheckReadTest(result As InspectionResult)
+        Dim readTest = result.ReadTest
+        If readTest Is Nothing Then Return
+        If readTest.FatalError <> "" Then
+            result.Add("展開テスト", FindingSeverity.Error, result.ZipFileName,
+                       "読み取りテストでZIPを開けませんでした(" & readTest.FatalError & ")。",
+                       "圧縮し直して、開けることを確認してから出品してください。")
+            Return
+        End If
+        For Each entry In readTest.Entries.Where(Function(e) Not e.Success)
+            result.Add("展開テスト", FindingSeverity.Error, entry.FullName,
+                       "ファイルが破損している可能性があります。" &
+                       "読み取りテストで最後まで正しく読めませんでした(" &
+                       entry.ErrorMessage & ")。",
+                       "元のファイルから圧縮し直してください。" &
+                       "元ファイル自体が壊れている場合は、作り直してから同梱してください。")
+        Next
+        If readTest.TotalCount > 0 AndAlso readTest.FailedCount = 0 Then
+            result.Add("展開テスト", FindingSeverity.Info, "(ZIP全体)",
+                       "全" & readTest.TotalCount & "件のファイルを最後まで読み取る" &
+                       "展開テストに合格しました(CRC不一致なし)。",
+                       "")
+        End If
+    End Sub
 
     ' ---------- 必須ドキュメント ----------
 

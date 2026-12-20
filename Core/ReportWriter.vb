@@ -14,6 +14,17 @@ sb.AppendLine("同梱ファイル: " & result.FileCount & "件 / 合計 " &
 FormatBytes(result.TotalBytes))
 sb.AppendLine("結果: エラー " & result.ErrorCount & "件 / 警告 " &
 result.WarningCount & "件 / 情報 " & result.InfoCount & "件")
+If result.ReadTest IsNot Nothing Then
+If result.ReadTest.FatalError <> "" Then
+sb.AppendLine("展開テスト(読み取りテスト): 実施できませんでした(" &
+result.ReadTest.FatalError & ")")
+Else
+sb.AppendLine("展開テスト(読み取りテスト): " & result.ReadTest.TotalCount &
+"件中 " & result.ReadTest.PassedCount & "件合格 / " &
+result.ReadTest.FailedCount & "件失敗" &
+If(result.ReadTest.TotalCount = 0, "(対象ファイルなし)", ""))
+End If
+End If
 sb.AppendLine()
 
 If result.Versions.Count > 0 Then

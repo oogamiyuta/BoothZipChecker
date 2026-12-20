@@ -30,6 +30,7 @@ Public Module SelfTestRunner
         TestWindowsPaths(outputDir)
         TestCustomRules(outputDir)
         TestZipCompare(outputDir)
+        TestZipReadTest(outputDir)
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -545,4 +546,152 @@ Public Module SelfTestRunner
               "files=" & String.Join(",", filesAfter) &
               " dirs=" & String.Join(",", dirsAfter))
     End Sub
+    ' ---------- 展開テスト(読み取りテスト) ----------
+
+    ' 無圧縮(Stored)で作る。データがそのまま格納されるため、
+    ' バイト列を直接書き換えてCRC不一致を再現できる。
+    Private Function MakeStoredZip(outputDir As String, fileName As String,
+                                   entries As Dictionary(Of String, Byte())) As String
+        Dim zipPath = Path.Combine(outputDir, fileName)
+        If File.Exists(zipPath) Then File.Delete(zipPath)
+        Using fs As New FileStream(zipPath, FileMode.CreateNew)
+            Using archive As New ZipArchive(fs, ZipArchiveMode.Create, False, Encoding.UTF8)
+                For Each pair In entries
+                    Dim entry = archive.CreateEntry(pair.Key, CompressionLevel.NoCompression)
+                    If Not pair.Key.EndsWith("/") Then
+                        Using stream = entry.Open()
+                            stream.Write(pair.Value, 0, pair.Value.Length)
+                        End Using
+                    End If
+                Next
+            End Using
+        End Using
+        Return zipPath
+    End Function
+
+    Private Function RepeatBytes(text As String, count As Integer) As Byte()
+        Dim one = Encoding.ASCII.GetBytes(text)
+        Dim bytes(count * one.Length - 1) As Byte
+        For i = 0 To count - 1
+            Array.Copy(one, 0, bytes, i * one.Length, one.Length)
+        Next
+        Return bytes
+    End Function
+
+    Private Function IndexOfBytes(haystack As Byte(), needle As Byte()) As Integer
+        For i = 0 To haystack.Length - needle.Length
+            Dim matched = True
+            For j = 0 To needle.Length - 1
+                If haystack(i + j) <> needle(j) Then
+                    matched = False
+                    Exit For
+                End If
+            Next
+            If matched Then Return i
+        Next
+        Return -1
+    End Function
+
+    Private Sub TestZipReadTest(outputDir As String)
+        ' CRC32の既知値("123456789" のCRC32は CBF43926)。
+        Check("展開テスト: CRC32既知値",
+              ZipReadTester.ComputeCrc32(Encoding.ASCII.GetBytes("123456789")) = &HCBF43926UI,
+              "crc32 vector")
+
+        ' 正常ZIPは全件合格。
+        Dim goodZip = MakeZip(outputDir, "ReadTestGood.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/data.bin", "0123456789abcdef"}})
+        Dim good = ZipReadTester.Test(goodZip)
+        Check("展開テスト: 正常ZIPは全件合格",
+              good.FatalError = "" AndAlso good.TotalCount = 2 AndAlso
+              good.PassedCount = 2 AndAlso good.FailedCount = 0 AndAlso good.AllPassed,
+              "total=" & good.TotalCount & " passed=" & good.PassedCount &
+              " fatal=" & good.FatalError)
+        Check("展開テスト: 正常ZIPは点検でも合格情報",
+              ZipInspector.Inspect(goodZip).Findings.Any(
+                  Function(f) f.Category = "展開テスト" AndAlso
+                              f.Severity = FindingSeverity.Info),
+              "no info finding")
+
+        ' データ本体を1バイト壊したZIPは、そのファイルだけ名指しで失敗。
+        Dim uniqueMarker = "READTEST-UNIQUE-CONTENT-0123456789"
+        Dim storedZip = MakeStoredZip(outputDir, "ReadTestStored.zip",
+            New Dictionary(Of String, Byte()) From {
+                {"SampleTool/good.txt", RepeatBytes("GOOD-DATA-", 20)},
+                {"SampleTool/broken.bin", RepeatBytes(uniqueMarker, 10)}})
+        Dim zipBytes = File.ReadAllBytes(storedZip)
+        Dim pos = IndexOfBytes(zipBytes, Encoding.ASCII.GetBytes(uniqueMarker))
+        Check("展開テスト: 破損位置を特定できる", pos >= 0, "marker not found")
+        If pos >= 0 Then
+            zipBytes(pos + 5) = CByte(zipBytes(pos + 5) Xor &HFF)
+            File.WriteAllBytes(storedZip, zipBytes)
+        End If
+        Dim storedInfoBefore = New FileInfo(storedZip)
+        Dim storedLengthBefore = storedInfoBefore.Length
+        Dim storedWriteBefore = storedInfoBefore.LastWriteTimeUtc
+        Dim broken = ZipReadTester.Test(storedZip)
+        Check("展開テスト: CRC不一致を失敗として検出",
+              broken.FatalError = "" AndAlso broken.TotalCount = 2 AndAlso
+              broken.FailedCount = 1 AndAlso Not broken.AllPassed,
+              "total=" & broken.TotalCount & " failed=" & broken.FailedCount &
+              " fatal=" & broken.FatalError)
+        Check("展開テスト: 破損ファイルを名指ししCRC理由を出す",
+              broken.Entries.Any(Function(e) e.FullName = "SampleTool/broken.bin" AndAlso
+                                             Not e.Success AndAlso
+                                             e.ErrorMessage.Contains("CRC32")) AndAlso
+              broken.Entries.Any(Function(e) e.FullName = "SampleTool/good.txt" AndAlso
+                                             e.Success),
+              String.Join(";", broken.Entries.Select(
+                  Function(e) e.FullName & "=" & e.Success & ":" & e.ErrorMessage)))
+        Dim inspected = ZipInspector.Inspect(storedZip)
+        Check("展開テスト: 点検結果に破損ファイルのエラー",
+              inspected.Findings.Any(Function(f) f.Category = "展開テスト" AndAlso
+                                                 f.Severity = FindingSeverity.Error AndAlso
+                                                 f.Target = "SampleTool/broken.bin"),
+              String.Join(";", inspected.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+        Check("展開テスト: レポートに実施結果が入る",
+              ReportWriter.BuildTextReport(inspected).Contains("展開テスト(読み取りテスト)"),
+              "report missing read test")
+        Dim storedInfoAfter = New FileInfo(storedZip)
+        Check("展開テスト: 対象ZIPへ書き込まない",
+              storedInfoAfter.Length = storedLengthBefore AndAlso
+              storedInfoAfter.LastWriteTimeUtc = storedWriteBefore,
+              "zip modified")
+
+        ' 空ZIPとフォルダだけのZIPは対象0件で致命的エラーにしない。
+        Dim emptyPath = Path.Combine(outputDir, "ReadTestEmpty.zip")
+        If File.Exists(emptyPath) Then File.Delete(emptyPath)
+        Using fs As New FileStream(emptyPath, FileMode.CreateNew)
+            Using archive As New ZipArchive(fs, ZipArchiveMode.Create)
+            End Using
+        End Using
+        Dim emptyResult = ZipReadTester.Test(emptyPath)
+        Check("展開テスト: 空ZIPは対象0件",
+              emptyResult.FatalError = "" AndAlso emptyResult.TotalCount = 0 AndAlso
+              emptyResult.FailedCount = 0,
+              "fatal=" & emptyResult.FatalError & " total=" & emptyResult.TotalCount)
+        Dim folderOnly = MakeZip(outputDir, "ReadTestFolders.zip",
+                                 New Dictionary(Of String, String) From {{"folder/", ""}})
+        Dim folderResult = ZipReadTester.Test(folderOnly)
+        Check("展開テスト: フォルダのみは対象0件",
+              folderResult.FatalError = "" AndAlso folderResult.TotalCount = 0,
+              "fatal=" & folderResult.FatalError & " total=" & folderResult.TotalCount)
+
+        ' 末尾を切り落としたZIPはZIP自体の破損としてFatalErrorにする。
+        Dim truncatedPath = Path.Combine(outputDir, "ReadTestTruncated.zip")
+        Dim goodBytes = File.ReadAllBytes(goodZip)
+        Dim truncated(goodBytes.Length - 31) As Byte
+        Array.Copy(goodBytes, truncated, truncated.Length)
+        File.WriteAllBytes(truncatedPath, truncated)
+        Dim truncatedResult = ZipReadTester.Test(truncatedPath)
+        Check("展開テスト: 切り落としたZIPはエラー",
+              truncatedResult.FatalError <> "",
+              "no fatal error")
+        Dim missingResult = ZipReadTester.Test(Path.Combine(outputDir, "存在しない-readtest.zip"))
+        Check("展開テスト: 存在しないZIPはエラー",
+              missingResult.FatalError <> "" AndAlso Not missingResult.AllPassed,
+              "no fatal error")
+    End Sub
+
 End Module
