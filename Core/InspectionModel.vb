@@ -108,3 +108,99 @@ Public Class InspectionResult
             .Message = message, .Suggestion = suggestion})
     End Sub
 End Class
+
+' ---------- 版違い点検(2つのZIPの比較) ----------
+
+Public Enum CompareDiffKind
+    OnlyInLeft = 0
+    OnlyInRight = 1
+    SizeChanged = 2
+    ' サイズは同じだがCRC32が違う(中身が変わっている)。
+    ContentChangedSameSize = 3
+    Same = 4
+End Enum
+
+Public Class CompareOptions
+    ' 各ZIPで全ファイルが1つの最上位フォルダ配下にある場合、その
+    ' フォルダ名を取り除いて比較する(旧版/新版でフォルダ名だけが
+    ' 違う場合でも中身同士を対応付けられる)。
+    Public Property StripTopFolder As Boolean = True
+End Class
+
+Public Class CompareEntry
+    Public Property Kind As CompareDiffKind
+    ' 比較キーとして使った相対パス(接頭辞除去後)。
+    Public Property RelativePath As String = ""
+    ' ZIP内の元のパス(片方にない場合は空)。
+    Public Property LeftPath As String = ""
+    Public Property RightPath As String = ""
+    Public Property LeftLength As Long?
+    Public Property RightLength As Long?
+
+    Public ReadOnly Property KindLabel As String
+        Get
+            Select Case Kind
+                Case CompareDiffKind.OnlyInLeft : Return "左だけにある"
+                Case CompareDiffKind.OnlyInRight : Return "右だけにある"
+                Case CompareDiffKind.SizeChanged : Return "サイズ変更"
+                Case CompareDiffKind.ContentChangedSameSize : Return "サイズ同じ・内容変更"
+                Case Else : Return "同じ"
+            End Select
+        End Get
+    End Property
+
+    ' 右 - 左(両方にある場合のみ)。それ以外はNothing。
+    Public ReadOnly Property SizeDelta As Long?
+        Get
+            If LeftLength.HasValue AndAlso RightLength.HasValue Then
+                Return RightLength.Value - LeftLength.Value
+            End If
+            Return Nothing
+        End Get
+    End Property
+End Class
+
+Public Class ZipCompareResult
+    Public Property LeftZipPath As String = ""
+    Public Property RightZipPath As String = ""
+    Public Property LeftZipFileName As String = ""
+    Public Property RightZipFileName As String = ""
+    Public Property ComparedAt As DateTime = DateTime.Now
+    Public Property StripTopFolder As Boolean
+    ' 実際に取り除いた最上位フォルダ名(取り除かなかった場合は空)。
+    Public Property LeftStrippedPrefix As String = ""
+    Public Property RightStrippedPrefix As String = ""
+    Public Property LeftFileCount As Integer
+    Public Property RightFileCount As Integer
+    ' 同じZIP内に同じパスが複数あった件数(最後の1件で比較した)。
+    Public Property LeftDuplicateCount As Integer
+    Public Property RightDuplicateCount As Integer
+    ' 差分だけ(同じファイルは含まない)。SameCountに件数だけ残す。
+    Public Property Diffs As New List(Of CompareEntry)
+    Public Property SameCount As Integer
+    Public Property FatalError As String = ""
+
+    Public ReadOnly Property OnlyInLeftCount As Integer
+        Get
+            Return Diffs.Where(Function(d) d.Kind = CompareDiffKind.OnlyInLeft).Count()
+        End Get
+    End Property
+
+    Public ReadOnly Property OnlyInRightCount As Integer
+        Get
+            Return Diffs.Where(Function(d) d.Kind = CompareDiffKind.OnlyInRight).Count()
+        End Get
+    End Property
+
+    Public ReadOnly Property SizeChangedCount As Integer
+        Get
+            Return Diffs.Where(Function(d) d.Kind = CompareDiffKind.SizeChanged).Count()
+        End Get
+    End Property
+
+    Public ReadOnly Property ContentChangedSameSizeCount As Integer
+        Get
+            Return Diffs.Where(Function(d) d.Kind = CompareDiffKind.ContentChangedSameSize).Count()
+        End Get
+    End Property
+End Class

@@ -2,16 +2,20 @@ Imports System.Drawing
 Imports System.IO
 Imports System.Windows.Forms
 
-' 無料版メイン画面: ZIP1件の点検とレポート書き出し。
+' 無料版メイン画面: ZIP1件の点検、2つのZIPの版違い点検と
+' レポート書き出し。
 ' 有料版はこの画面を継承し、下部パネルに有料機能を追加する。
 Public Class MainForm
     Inherits Form
 
     Protected ReadOnly ZipPathBox As New TextBox()
+    Protected ReadOnly CompareZipPathBox As New TextBox()
+    Protected ReadOnly StripTopFolderCheck As New CheckBox()
     Protected ReadOnly SummaryLabel As New Label()
     Protected ReadOnly FindingsGrid As New DataGridView()
     Protected ReadOnly ReportBox As New TextBox()
     Protected LastResult As InspectionResult
+    Protected LastCompareResult As ZipCompareResult
 
     Public Sub New()
         Text = "BOOTH出品ZIP点検 (" & EditionGate.DisplayName & ")"
@@ -21,13 +25,14 @@ Public Class MainForm
         StartPosition = FormStartPosition.CenterScreen
         AllowDrop = True
 
-        Dim topPanel As New Panel With {.Dock = DockStyle.Top, .Height = 92, .Padding = New Padding(10)}
+        Dim topPanel As New Panel With {.Dock = DockStyle.Top, .Height = 220, .Padding = New Padding(10)}
         Dim guide As New Label With {
-            .Text = "出品予定ZIPを選ぶか、この画面へドラッグ&ドロップしてください(読み取り専用点検です)。",
+            .Text = "出品予定ZIPを選ぶか、ドラッグ&ドロップしてください(読み取り専用)。" &
+                    "2件まとめて落とすと版違い点検になります。",
             .Dock = DockStyle.Top, .Height = 22}
         ZipPathBox.Dock = DockStyle.Top
         ZipPathBox.ReadOnly = True
-        ZipPathBox.PlaceholderText = "ZIPファイルのパス"
+        ZipPathBox.PlaceholderText = "ZIPファイルのパス(左: 新版/有料版など)"
 
         Dim buttonRow As New FlowLayoutPanel With {
             .Dock = DockStyle.Top, .Height = 34, .Padding = New Padding(0, 4, 0, 0)}
@@ -40,6 +45,44 @@ Public Class MainForm
         Dim exportCsvButton As New Button With {.Text = "レポート保存(CSV)", .Width = 150, .Height = 28}
         AddHandler exportCsvButton.Click, Sub() ExportReport(csv:=True)
         buttonRow.Controls.AddRange({selectButton, inspectButton, exportTextButton, exportCsvButton})
+
+        Dim compareGuide As New Label With {
+            .Text = "版違い点検: 比較先ZIP(右: 旧版/無料版など)と展開せずに比較します。",
+            .Dock = DockStyle.Top, .Height = 22}
+        CompareZipPathBox.Dock = DockStyle.Top
+        CompareZipPathBox.ReadOnly = True
+        CompareZipPathBox.PlaceholderText = "比較先ZIPファイルのパス(右)"
+
+        ' 最小幅(760px)でもボタンが隠れないよう、比較操作は2行に分ける。
+        Dim compareRow As New FlowLayoutPanel With {
+            .Dock = DockStyle.Top, .Height = 34, .Padding = New Padding(0, 4, 0, 0),
+            .WrapContents = False}
+        Dim selectCompareButton As New Button With {.Text = "比較先ZIPを選ぶ", .Width = 140, .Height = 28}
+        AddHandler selectCompareButton.Click, AddressOf OnSelectCompareZip
+        Dim compareButton As New Button With {.Text = "版違い点検する", .Width = 130, .Height = 28}
+        AddHandler compareButton.Click, AddressOf OnCompare
+        StripTopFolderCheck.Text = "最上位フォルダ名を取り除いて比較"
+        StripTopFolderCheck.Checked = True
+        StripTopFolderCheck.Width = 250
+        StripTopFolderCheck.Height = 28
+        compareRow.Controls.AddRange({selectCompareButton, compareButton, StripTopFolderCheck})
+
+        Dim compareExportRow As New FlowLayoutPanel With {
+            .Dock = DockStyle.Top, .Height = 34, .Padding = New Padding(0, 4, 0, 0),
+            .WrapContents = False}
+        Dim exportCompareTextButton As New Button With {
+            .Text = "比較レポート保存(テキスト)", .Width = 200, .Height = 28}
+        AddHandler exportCompareTextButton.Click, Sub() ExportCompareReport(csv:=False)
+        Dim exportCompareCsvButton As New Button With {
+            .Text = "比較レポート保存(CSV)", .Width = 180, .Height = 28}
+        AddHandler exportCompareCsvButton.Click, Sub() ExportCompareReport(csv:=True)
+        compareExportRow.Controls.AddRange({exportCompareTextButton, exportCompareCsvButton})
+
+        ' Dock=Topは後から追加したものが上になるため、逆順に追加する。
+        topPanel.Controls.Add(compareExportRow)
+        topPanel.Controls.Add(compareRow)
+        topPanel.Controls.Add(CompareZipPathBox)
+        topPanel.Controls.Add(compareGuide)
         topPanel.Controls.Add(buttonRow)
         topPanel.Controls.Add(ZipPathBox)
         topPanel.Controls.Add(guide)
@@ -88,7 +131,7 @@ Public Class MainForm
             Dim proGuide As New Label With {
                 .Dock = DockStyle.Bottom, .Height = 24,
                 .Padding = New Padding(10, 4, 10, 0),
-                .Text = "有料版: 商品別プリセット / 複数ZIP一括 / 前回との差分比較 / 点検履歴 / 同梱物一覧生成"}
+                .Text = "有料版: 商品別プリセット / 複数ZIP一括 / 前回との差分比較(履歴から自動) / 点検履歴 / 同梱物一覧生成"}
             Controls.Add(proGuide)
             proGuide.BringToFront()
         End If
@@ -123,6 +166,14 @@ Public Class MainForm
         Return ZipPathBox.Text.Trim()
     End Function
 
+    Protected Sub SetCompareZipPath(path As String)
+        CompareZipPathBox.Text = path
+    End Sub
+
+    Protected Function CurrentCompareZipPath() As String
+        Return CompareZipPathBox.Text.Trim()
+    End Function
+
     Private Sub OnSelectZip(sender As Object, e As EventArgs)
         Using dialog As New OpenFileDialog()
             dialog.Filter = "ZIPファイル (*.zip)|*.zip|すべてのファイル (*.*)|*.*"
@@ -136,10 +187,87 @@ Public Class MainForm
 
     Private Sub HandleDragDrop(sender As Object, e As DragEventArgs)
         Dim files = TryCast(e.Data.GetData(DataFormats.FileDrop), String())
-        If files IsNot Nothing AndAlso files.Length > 0 Then
+        If files IsNot Nothing AndAlso files.Length >= 2 Then
+            SetZipPath(files(0))
+            SetCompareZipPath(files(1))
+            RunCompare()
+        ElseIf files IsNot Nothing AndAlso files.Length > 0 Then
             SetZipPath(files(0))
             RunInspection()
         End If
+    End Sub
+
+    Private Sub OnSelectCompareZip(sender As Object, e As EventArgs)
+        Using dialog As New OpenFileDialog()
+            dialog.Filter = "ZIPファイル (*.zip)|*.zip|すべてのファイル (*.*)|*.*"
+            dialog.Title = "比較先ZIP(旧版/無料版など)を選んでください"
+            If dialog.ShowDialog(Me) = DialogResult.OK Then
+                SetCompareZipPath(dialog.FileName)
+                If CurrentZipPath() <> "" Then RunCompare()
+            End If
+        End Using
+    End Sub
+
+    Private Sub OnCompare(sender As Object, e As EventArgs)
+        RunCompare()
+    End Sub
+
+    Protected Sub RunCompare()
+        Dim leftPath = CurrentZipPath()
+        Dim rightPath = CurrentCompareZipPath()
+        If leftPath = "" OrElse rightPath = "" Then
+            MessageBox.Show(Me, "左(新版など)と右(旧版など)の両方のZIPを選んでください。",
+                            "確認", MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Cursor = Cursors.WaitCursor
+        Try
+            Dim options As New CompareOptions With {
+                .StripTopFolder = StripTopFolderCheck.Checked}
+            LastCompareResult = ZipComparer.Compare(leftPath, rightPath, options)
+            ShowCompareResult(LastCompareResult)
+        Finally
+            Cursor = Cursors.Default
+        End Try
+    End Sub
+
+    Protected Sub ShowCompareResult(result As ZipCompareResult)
+        If result.FatalError <> "" Then
+            SummaryLabel.Text = "版違い点検: " & result.FatalError
+            FindingsGrid.Rows.Clear()
+            ReportBox.Text = ReportWriter.BuildCompareTextReport(result).Replace(vbLf, vbCrLf)
+            Return
+        End If
+        SummaryLabel.Text = "版違い点検 " & result.LeftZipFileName & " / " &
+            result.RightZipFileName & " : 左だけ" & result.OnlyInLeftCount &
+            "件 / 右だけ" & result.OnlyInRightCount & "件 / サイズ変更" &
+            result.SizeChangedCount & "件 / サイズ同じ・内容変更" &
+            result.ContentChangedSameSizeCount & "件 / 同じ" & result.SameCount & "件"
+        SetGridHeaders("種別", "相対パス", "左のパス", "右のパス", "サイズ")
+        FindingsGrid.Rows.Clear()
+        For Each d In result.Diffs
+            Dim rowIndex = FindingsGrid.Rows.Add(
+                d.KindLabel, d.RelativePath, d.LeftPath, d.RightPath,
+                ReportWriter.CompareSizeText(d))
+            Dim row = FindingsGrid.Rows(rowIndex)
+            Select Case d.Kind
+                Case CompareDiffKind.OnlyInLeft, CompareDiffKind.OnlyInRight
+                    row.DefaultCellStyle.BackColor = Color.FromArgb(255, 244, 214)
+                Case CompareDiffKind.SizeChanged,
+                     CompareDiffKind.ContentChangedSameSize
+                    row.DefaultCellStyle.BackColor = Color.FromArgb(225, 240, 255)
+            End Select
+        Next
+        ReportBox.Text = ReportWriter.BuildCompareTextReport(result).Replace(vbLf, vbCrLf)
+    End Sub
+
+    Private Sub SetGridHeaders(h0 As String, h1 As String, h2 As String,
+                               h3 As String, h4 As String)
+        FindingsGrid.Columns(0).HeaderText = h0
+        FindingsGrid.Columns(1).HeaderText = h1
+        FindingsGrid.Columns(2).HeaderText = h2
+        FindingsGrid.Columns(3).HeaderText = h3
+        FindingsGrid.Columns(4).HeaderText = h4
     End Sub
 
     Private Sub OnInspect(sender As Object, e As EventArgs)
@@ -167,6 +295,7 @@ Public Class MainForm
         SummaryLabel.Text = result.ZipFileName & " : ファイル" & result.FileCount &
             "件 / エラー" & result.ErrorCount & "件 / 警告" & result.WarningCount &
             "件 / 情報" & result.InfoCount & "件"
+        SetGridHeaders("重要度", "分類", "対象", "内容", "直し方候補")
         FindingsGrid.Rows.Clear()
         For Each f In result.Findings.
                 OrderByDescending(Function(x) CInt(x.Severity)).
@@ -190,7 +319,7 @@ Public Class MainForm
         ReportBox.Text = "[" & CStr(row.Cells(0).Value) & "] " &
             CStr(row.Cells(1).Value) & " - " & CStr(row.Cells(2).Value) & vbCrLf &
             CStr(row.Cells(3).Value) & vbCrLf &
-            "直し方候補: " & CStr(row.Cells(4).Value)
+            FindingsGrid.Columns(4).HeaderText & ": " & CStr(row.Cells(4).Value)
     End Sub
 
     Private Sub ExportReport(csv As Boolean)
@@ -206,6 +335,26 @@ Public Class MainForm
             If dialog.ShowDialog(Me) = DialogResult.OK Then
                 Dim content = If(csv, ReportWriter.BuildCsvReport(LastResult),
                                  ReportWriter.BuildTextReport(LastResult))
+                ReportWriter.SaveText(dialog.FileName, content)
+                MessageBox.Show(Me, "保存しました: " & dialog.FileName, "完了",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information)
+            End If
+        End Using
+    End Sub
+
+    Private Sub ExportCompareReport(csv As Boolean)
+        If LastCompareResult Is Nothing Then
+            MessageBox.Show(Me, "先に版違い点検を実行してください。", "確認",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Using dialog As New SaveFileDialog()
+            dialog.Filter = If(csv, "CSVファイル (*.csv)|*.csv", "テキストファイル (*.txt)|*.txt")
+            dialog.FileName = Path.GetFileNameWithoutExtension(LastCompareResult.LeftZipFileName) &
+                              "-版違い点検レポート" & If(csv, ".csv", ".txt")
+            If dialog.ShowDialog(Me) = DialogResult.OK Then
+                Dim content = If(csv, ReportWriter.BuildCompareCsvReport(LastCompareResult),
+                                 ReportWriter.BuildCompareTextReport(LastCompareResult))
                 ReportWriter.SaveText(dialog.FileName, content)
                 MessageBox.Show(Me, "保存しました: " & dialog.FileName, "完了",
                                 MessageBoxButtons.OK, MessageBoxIcon.Information)
