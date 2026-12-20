@@ -25,9 +25,9 @@ Public Class MainForm
         StartPosition = FormStartPosition.CenterScreen
         AllowDrop = True
 
-        Dim topPanel As New Panel With {.Dock = DockStyle.Top, .Height = 186, .Padding = New Padding(10)}
+        Dim topPanel As New Panel With {.Dock = DockStyle.Top, .Height = 220, .Padding = New Padding(10)}
         Dim guide As New Label With {
-            .Text = "出品予定ZIPを選ぶか、この画面へドラッグ&ドロップしてください(読み取り専用点検です)。" &
+            .Text = "出品予定ZIPを選ぶか、ドラッグ&ドロップしてください(読み取り専用)。" &
                     "2件まとめて落とすと版違い点検になります。",
             .Dock = DockStyle.Top, .Height = 22}
         ZipPathBox.Dock = DockStyle.Top
@@ -47,15 +47,16 @@ Public Class MainForm
         buttonRow.Controls.AddRange({selectButton, inspectButton, exportTextButton, exportCsvButton})
 
         Dim compareGuide As New Label With {
-            .Text = "版違い点検: 比較先ZIP(右: 旧版/無料版など)を選ぶと、展開せずに" &
-                    "片方だけのファイルとサイズ差を一覧表示します。",
+            .Text = "版違い点検: 比較先ZIP(右: 旧版/無料版など)と展開せずに比較します。",
             .Dock = DockStyle.Top, .Height = 22}
         CompareZipPathBox.Dock = DockStyle.Top
         CompareZipPathBox.ReadOnly = True
         CompareZipPathBox.PlaceholderText = "比較先ZIPファイルのパス(右)"
 
+        ' 最小幅(760px)でもボタンが隠れないよう、比較操作は2行に分ける。
         Dim compareRow As New FlowLayoutPanel With {
-            .Dock = DockStyle.Top, .Height = 34, .Padding = New Padding(0, 4, 0, 0)}
+            .Dock = DockStyle.Top, .Height = 34, .Padding = New Padding(0, 4, 0, 0),
+            .WrapContents = False}
         Dim selectCompareButton As New Button With {.Text = "比較先ZIPを選ぶ", .Width = 140, .Height = 28}
         AddHandler selectCompareButton.Click, AddressOf OnSelectCompareZip
         Dim compareButton As New Button With {.Text = "版違い点検する", .Width = 130, .Height = 28}
@@ -64,16 +65,21 @@ Public Class MainForm
         StripTopFolderCheck.Checked = True
         StripTopFolderCheck.Width = 250
         StripTopFolderCheck.Height = 28
+        compareRow.Controls.AddRange({selectCompareButton, compareButton, StripTopFolderCheck})
+
+        Dim compareExportRow As New FlowLayoutPanel With {
+            .Dock = DockStyle.Top, .Height = 34, .Padding = New Padding(0, 4, 0, 0),
+            .WrapContents = False}
         Dim exportCompareTextButton As New Button With {
             .Text = "比較レポート保存(テキスト)", .Width = 200, .Height = 28}
         AddHandler exportCompareTextButton.Click, Sub() ExportCompareReport(csv:=False)
         Dim exportCompareCsvButton As New Button With {
             .Text = "比較レポート保存(CSV)", .Width = 180, .Height = 28}
         AddHandler exportCompareCsvButton.Click, Sub() ExportCompareReport(csv:=True)
-        compareRow.Controls.AddRange({selectCompareButton, compareButton, StripTopFolderCheck,
-                                      exportCompareTextButton, exportCompareCsvButton})
+        compareExportRow.Controls.AddRange({exportCompareTextButton, exportCompareCsvButton})
 
         ' Dock=Topは後から追加したものが上になるため、逆順に追加する。
+        topPanel.Controls.Add(compareExportRow)
         topPanel.Controls.Add(compareRow)
         topPanel.Controls.Add(CompareZipPathBox)
         topPanel.Controls.Add(compareGuide)

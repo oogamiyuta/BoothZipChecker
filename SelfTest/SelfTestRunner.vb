@@ -505,6 +505,10 @@ Public Module SelfTestRunner
         Check("版違い: 壊れたZIPはエラー",
               brokenCompare.FatalError <> "" AndAlso brokenCompare.Diffs.Count = 0,
               brokenCompare.FatalError)
+        Check("版違い: 失敗時のCSVにもエラーが残る",
+              ReportWriter.BuildCompareCsvReport(brokenCompare).Contains("エラー") AndAlso
+              ReportWriter.BuildCompareCsvReport(brokenCompare).Contains(brokenCompare.FatalError),
+              ReportWriter.BuildCompareCsvReport(brokenCompare))
         Dim missingCompare = ZipComparer.Compare(Path.Combine(outputDir, "存在しない.zip"), rightZip)
         Check("版違い: 存在しないZIPはエラー",
               missingCompare.FatalError <> "" AndAlso missingCompare.Diffs.Count = 0,
@@ -530,7 +534,7 @@ Public Module SelfTestRunner
         Dim dirsAfter = Directory.GetDirectories(outputDir).
             Select(Function(d) Path.GetFileName(d)).OrderBy(Function(d) d).ToList()
         Dim expectedFiles = filesBefore.
-            Concat({"CompareRootLeft.zip", "CompareRootRight.zip"}).
+            Union({"CompareRootLeft.zip", "CompareRootRight.zip"}).
             OrderBy(Function(f) f).ToList()
         Dim leftInfoAfter = New FileInfo(leftZip)
         Check("版違い: ZIPを展開せず読み取り専用",

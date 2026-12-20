@@ -123,6 +123,15 @@ End Function
 Public Function BuildCompareCsvReport(result As ZipCompareResult) As String
     Dim sb As New StringBuilder()
     sb.AppendLine("左ZIP,右ZIP,比較日時,種別,相対パス,左のパス,右のパス,左サイズ,右サイズ,サイズ差(右-左)")
+    If result.FatalError <> "" Then
+        ' 失敗をヘッダーだけのCSVにしない(差分なしと誤認するため)。
+        sb.AppendLine(String.Join(",", {
+            Csv(result.LeftZipFileName), Csv(result.RightZipFileName),
+            Csv(result.ComparedAt.ToString("yyyy-MM-dd HH:mm:ss")),
+            Csv("エラー"), Csv(result.FatalError), Csv(""), Csv(""),
+            Csv(""), Csv(""), Csv("")}))
+        Return sb.ToString()
+    End If
     For Each d In result.Diffs
         sb.AppendLine(String.Join(",", {
             Csv(result.LeftZipFileName), Csv(result.RightZipFileName),
