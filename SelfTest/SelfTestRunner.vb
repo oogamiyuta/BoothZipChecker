@@ -1,4 +1,4 @@
-Imports System.IO
+﻿Imports System.IO
 Imports System.IO.Compression
 Imports System.Text
 
@@ -31,6 +31,9 @@ Public Module SelfTestRunner
         TestCustomRules(outputDir)
         TestZipCompare(outputDir)
         TestZipReadTest(outputDir)
+        TestPersonalInfo(outputDir)
+        TestJunkFiles(outputDir)
+        TestTreePreview(outputDir)
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -692,6 +695,100 @@ Public Module SelfTestRunner
         Check("展開テスト: 存在しないZIPはエラー",
               missingResult.FatalError <> "" AndAlso Not missingResult.AllPassed,
               "no fatal error")
+    End Sub
+
+Private Sub TestPersonalInfo(outputDir As String)
+        ' 架空の連絡先のみを使う(テスト用カード番号 4242... はLuhn合格の周知のテスト番号)。
+        Dim zip = MakeZip(outputDir, "Personal.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/顧客名簿.csv", "name,note" & vbLf & "dummy,dummy"},
+            {"SampleTool/contact.txt",
+             "連絡先 taro.yamada@sample-company.co.jp 電話 090-1234-5678 〒100-0001" & vbLf &
+             "card 4242424242424242" & vbLf & "マイナンバー 123456789012"},
+            {"SampleTool/public.txt", "連絡先は info@example.com です"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("個人情報: 名簿ファイル名を警告",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("顧客名簿.csv")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+        Check("個人情報: メールアドレスを検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("メールアドレス")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: 電話番号を検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("電話番号らしき")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: 郵便番号を検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("郵便番号")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: カード番号(Luhn合格)をエラー",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("クレジットカード") AndAlso
+                                              f.Severity = FindingSeverity.Error),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: マイナンバー文脈をエラー",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("マイナンバー")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: example.comは誤検出しない",
+              Not result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                                  f.Target.EndsWith("public.txt")),
+              String.Join(";", result.Findings.Select(Function(f) f.Target)))
+        Dim report = ReportWriter.BuildTextReport(result)
+        Check("個人情報: レポートに生の値が残らない",
+              Not report.Contains("taro.yamada@sample-company.co.jp") AndAlso
+              Not report.Contains("090-1234-5678") AndAlso
+              Not report.Contains("4242424242424242") AndAlso
+              Not report.Contains("123456789012"),
+              "raw personal value leaked")
+        Check("個人情報: Luhn判定",
+              ZipInspector.LuhnValid("4242424242424242") AndAlso
+              Not ZipInspector.LuhnValid("4242424242424241") AndAlso
+              Not ZipInspector.LuhnValid("123"),
+              "luhn")
+    End Sub
+
+    Private Sub TestJunkFiles(outputDir As String)
+        Dim zip = MakeZip(outputDir, "Junk.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/debug.log", "dummy"},
+            {"SampleTool/crash.dmp", "dummy"},
+            {"SampleTool/work.swp", "dummy"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("不要ファイル: ログ/ダンプ/スワップを検出",
+              result.Findings.Where(Function(f) f.Message.Contains("不要ファイル")).Count() = 3,
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+    End Sub
+
+    Private Sub TestTreePreview(outputDir As String)
+        Dim zip = MakeZip(outputDir, "Tree.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/sub/data.txt", "dummy"},
+            {"SampleTool/inner.zip", "dummy-not-a-zip"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("階層ツリー: プレビューが生成される",
+              result.TreePreview.Contains("SampleTool/") AndAlso
+              result.TreePreview.Contains("sub/") AndAlso
+              result.TreePreview.Contains("data.txt"),
+              result.TreePreview)
+        Check("階層ツリー: レポートにツリーが入る",
+              ReportWriter.BuildTextReport(result).Contains("フォルダ階層ツリー"),
+              "tree missing in report")
+        Check("入れ子ZIP: 件数を数える",
+              result.NestedArchiveCount = 1,
+              "nested=" & result.NestedArchiveCount)
+        Check("入れ子ZIP: 既存の入れ子指摘(情報)も維持",
+              result.Findings.Any(Function(f) f.Message.Contains("入れ子") AndAlso
+                                              f.Severity = FindingSeverity.Info),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
     End Sub
 
 End Module

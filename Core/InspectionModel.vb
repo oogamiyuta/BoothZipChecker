@@ -1,4 +1,4 @@
-' BOOTH出品ZIP点検: 点検結果モデル。
+﻿' BOOTH出品ZIP点検: 点検結果モデル。
 ' 点検は読み取り専用で、ZIPの修正・再圧縮は行わない。
 
 Public Enum FindingSeverity
@@ -72,6 +72,15 @@ Public Class InspectionResult
     Public Property FatalError As String = ""
     ' 展開テスト(読み取りテスト)の結果。ZipInspectorがZipReadTesterで埋める。
     Public Property ReadTest As ZipReadTestResult
+    ' 展開後のフォルダ階層ツリープレビュー(テキスト)。ZipInspectorが埋める。
+    Public Property TreePreview As String = ""
+    ' 入れ子になっている圧縮ファイルの件数。
+    Public ReadOnly Property NestedArchiveCount As Integer
+        Get
+            Return Entries.Where(Function(e) Not e.IsDirectory AndAlso
+                ZipInspector.IsNestedArchiveFileName(e.Name)).Count()
+        End Get
+    End Property
 
     Public ReadOnly Property ErrorCount As Integer
         Get

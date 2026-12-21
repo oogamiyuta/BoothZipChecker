@@ -1,4 +1,4 @@
-Imports System.IO
+﻿Imports System.IO
 Imports System.Text
 
 ' 点検レポートのテキスト/CSV生成。秘密らしき値は点検時点で
@@ -49,6 +49,12 @@ If f.Suggestion <> "" Then
 sb.AppendLine(" 直し方候補: " & f.Suggestion)
 End If
 Next
+End If
+If result.TreePreview <> "" Then
+sb.AppendLine("フォルダ階層ツリー(展開後プレビュー):")
+sb.AppendLine(result.TreePreview)
+sb.AppendLine("入れ子圧縮ファイル: " & result.NestedArchiveCount & "件")
+sb.AppendLine()
 End If
 sb.AppendLine()
 sb.AppendLine("※ 本ツールは読み取り専用点検です。ZIPの修正・再圧縮は行いません。")

@@ -1,4 +1,4 @@
-Imports System.Diagnostics
+﻿Imports System.Diagnostics
 Imports System.IO
 Imports System.IO.Compression
 Imports System.Text
@@ -106,6 +106,8 @@ Public Module ZipInspector
         CheckContamination(result, options)
         CheckCustomRules(result, options)
         CheckSecrets(result, textContents)
+        CheckPersonalInfo(result, textContents)
+        result.TreePreview = BuildTreePreview(result.Entries)
         CheckJapaneseNames(result)
         CheckWindowsPaths(result)
         Return result
@@ -395,6 +397,12 @@ Public Module ZipInspector
                    lowerName.StartsWith(".#") Then
                 AddContamination(result, entry, "一時ファイル/バックアップファイル(" & entry.Name & ")が混入しています。",
                                  "作業中の残骸でないか確認し、不要なら除外してください。")
+            ElseIf lowerName.EndsWith(".log") OrElse lowerName.EndsWith(".dmp") OrElse
+                   lowerName.EndsWith(".dump") OrElse lowerName.EndsWith(".cache") OrElse
+                   lowerName.EndsWith(".pyc") OrElse lowerName.EndsWith(".swp") OrElse
+                   lowerName.EndsWith(".swo") Then
+                AddContamination(result, entry, "不要ファイル(" & entry.Name & ")が混入しています。ログ・ダンプ・キャッシュ等の作業ファイルです。",
+                                 "配布物に不要です。除外して圧縮し直してください。")
             ElseIf Not entry.IsDirectory AndAlso IsNestedArchiveName(lowerName) Then
                 result.Add("混入", FindingSeverity.Info, path,
                            "ZIPの中に圧縮ファイル(" & entry.Name & ")が入れ子になっています。",
@@ -449,6 +457,11 @@ Public Module ZipInspector
             End If
         Next
         Return Nothing
+    End Function
+
+    ' ファイル名(大文字小文字不問)が入れ子圧縮ファイルかどうか。
+    Public Function IsNestedArchiveFileName(name As String) As Boolean
+        Return IsNestedArchiveName(name.ToLowerInvariant())
     End Function
 
     Private Function IsNestedArchiveName(lowerName As String) As Boolean
@@ -708,6 +721,143 @@ Public Module ZipInspector
             If name.Contains(marker) Then hits += 1
         Next
         Return hits >= 2
+    End Function
+
+    ' ---------- 個人情報らしき混入 (#453) ----------
+
+    ' ファイル名に個人情報らしさがある語(強い語はエラー、弱い語は警告)。
+    Private ReadOnly PersonalNameStrong As String() = {
+        "マイナンバー", "個人番号", "身分証", "免許証", "パスポート", "クレジットカード",
+        "銀行口座", "口座番号", "mynumber"}
+    Private ReadOnly PersonalNameWeak As String() = {
+        "個人情報", "住所録", "住所一覧", "電話番号", "電話帳", "名簿", "顧客", "会員一覧",
+        "会員リスト", "注文一覧", "発送先", "履歴書", "個人データ",
+        "address", "phone", "personal", "customer", "member_list", "resume"}
+
+    Private ReadOnly EmailRegex As New Regex(
+        "[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}",
+        RegexOptions.Compiled)
+    Private ReadOnly PhoneRegex As New Regex(
+        "(?:0\d{1,4}[- ]\d{1,4}[- ]\d{4}|0[789]0\d{8})",
+        RegexOptions.Compiled)
+    Private ReadOnly PostalRegex As New Regex(
+        "〒\s*\d{3}[- ]\d{4}", RegexOptions.Compiled)
+
+    ' 値はマスクして報告する(生の個人情報をレポートに残さない)。
+    Private Sub CheckPersonalInfo(result As InspectionResult,
+                                  textContents As Dictionary(Of String, String))
+        For Each entry In result.Entries.Where(Function(e) Not e.IsDirectory)
+            Dim lower = entry.Name.ToLowerInvariant()
+            Dim hay = entry.FullName
+            Dim strong = PersonalNameStrong.FirstOrDefault(
+                Function(k) hay.Contains(k) OrElse lower.Contains(k))
+            If strong IsNot Nothing Then
+                result.Add("個人情報", FindingSeverity.Error, entry.FullName,
+                           "個人情報を含みうるファイル名です(「" & strong & "」)。",
+                           "配布物に個人情報ファイルが混入していないか中身を確認し、不要なら直ちに除外してください。")
+                Continue For
+            End If
+            Dim weak = PersonalNameWeak.FirstOrDefault(
+                Function(k) hay.Contains(k) OrElse lower.Contains(k))
+            If weak IsNot Nothing Then
+                result.Add("個人情報", FindingSeverity.Warning, entry.FullName,
+                           "個人情報を含みうるファイル名です(「" & weak & "」)。",
+                           "中身に実在の氏名・住所・連絡先が含まれていないか確認し、不要なら除外してください。")
+            End If
+        Next
+
+        For Each pair In textContents
+            Dim text = pair.Value
+            For Each m As Match In EmailRegex.Matches(text)
+                Dim raw = m.Value
+                Dim domain = raw.Substring(raw.IndexOf("@"c) + 1).ToLowerInvariant()
+                If domain.StartsWith("example.") OrElse domain = "example.com" OrElse
+                   domain = "example.jp" OrElse domain.EndsWith(".example") OrElse
+                   domain.EndsWith(".invalid") OrElse domain.EndsWith(".test") Then
+                    Continue For
+                End If
+                result.Add("個人情報", FindingSeverity.Warning, pair.Key,
+                           "メールアドレスらしき文字列があります: " & MaskSecret(raw),
+                           "作者自身の公開連絡先なら問題ありません。第三者のアドレスや非公開のアドレスなら削除してください。")
+                Exit For
+            Next
+            For Each m As Match In PhoneRegex.Matches(text)
+                result.Add("個人情報", FindingSeverity.Warning, pair.Key,
+                           "電話番号らしき文字列があります: " & MaskSecret(m.Value),
+                           "作者自身の公開連絡先なら問題ありません。第三者の番号や非公開の番号なら削除してください。")
+                Exit For
+            Next
+            For Each m As Match In PostalRegex.Matches(text)
+                result.Add("個人情報", FindingSeverity.Warning, pair.Key,
+                           "郵便番号らしき文字列があります: " & MaskSecret(m.Value),
+                           "住所と組み合わさると個人の特定につながります。不要なら削除してください。")
+                Exit For
+            Next
+            ' カード番号らしき数字列はLuhn検査を通ったものだけ警告する。
+            For Each m As Match In Regex.Matches(text, "\d[\d \-]{12,}\d")
+                Dim digits = New String(m.Value.Where(Function(c) Char.IsDigit(c)).ToArray())
+                If digits.Length >= 13 AndAlso digits.Length <= 16 AndAlso LuhnValid(digits) Then
+                    result.Add("個人情報", FindingSeverity.Error, pair.Key,
+                               "クレジットカード番号らしき数字列があります: " & MaskSecret(digits),
+                               "実物の番号なら直ちに削除してください。テスト用の番号ならその旨を明記してください。")
+                    Exit For
+                End If
+            Next
+            ' マイナンバー文脈: キーワードと同じ行にある12桁の数字列。
+            For Each line In text.Split({vbLf, vbCr}, StringSplitOptions.RemoveEmptyEntries)
+                If (line.Contains("マイナンバー") OrElse line.Contains("個人番号")) AndAlso
+                   Regex.IsMatch(line, "(?<!\d)\d{12}(?!\d)") Then
+                    result.Add("個人情報", FindingSeverity.Error, pair.Key,
+                               "マイナンバー(個人番号)らしき12桁の数字列が、個人番号の文脈で書かれています(値は伏せています)。",
+                               "実物の番号なら直ちに削除してください。")
+                    Exit For
+                End If
+            Next
+        Next
+    End Sub
+
+    Public Function LuhnValid(digits As String) As Boolean
+        If digits.Length < 13 OrElse Not digits.All(Function(c) Char.IsDigit(c)) Then Return False
+        Dim sum = 0
+        Dim dbl = False
+        For i = digits.Length - 1 To 0 Step -1
+            Dim d = AscW(digits(i)) - AscW("0"c)
+            If dbl Then
+                d *= 2
+                If d > 9 Then d -= 9
+            End If
+            sum += d
+            dbl = Not dbl
+        Next
+        Return sum Mod 10 = 0
+    End Function
+
+    ' ---------- フォルダ階層ツリープレビュー (#468) ----------
+
+    ' 展開後の階層をテキストツリーにする。読み取り専用で展開はしない。
+    Public Function BuildTreePreview(entries As List(Of ZipEntryInfo)) As String
+        Dim sb As New StringBuilder()
+        Dim sorted = entries.Select(Function(e) e.FullName.TrimEnd("/"c)).
+            Where(Function(p) p <> "").
+            OrderBy(Function(p) p, StringComparer.OrdinalIgnoreCase).ToList()
+        Dim shown As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase)
+        For Each path In sorted
+            Dim parts = path.Split("/"c)
+            For depth = 0 To parts.Length - 1
+                Dim partialPath = String.Join("/", parts.Take(depth + 1))
+                If Not shown.Add(partialPath) Then Continue For
+                Dim isFileLeaf = (depth = parts.Length - 1) AndAlso
+                    Not entries.Any(Function(e) e.FullName.TrimEnd("/"c) = path AndAlso e.IsDirectory)
+                For d = 0 To depth - 1
+                    sb.Append("│  ")
+                Next
+                sb.Append(If(depth = 0, "", "├─ "))
+                sb.Append(parts(depth))
+                If Not isFileLeaf Then sb.Append("/")
+                sb.AppendLine()
+            Next
+        Next
+        Return sb.ToString().TrimEnd()
     End Function
 
     ' ---------- 低レベル読み取り ----------
