@@ -1,4 +1,4 @@
-Imports System.IO
+﻿Imports System.IO
 Imports System.IO.Compression
 Imports System.Text
 
@@ -30,6 +30,12 @@ Public Module SelfTestRunner
         TestWindowsPaths(outputDir)
         TestCustomRules(outputDir)
         TestZipCompare(outputDir)
+        TestZipReadTest(outputDir)
+        TestPersonalInfo(outputDir)
+        TestJunkFiles(outputDir)
+        TestTreePreview(outputDir)
+        TestCsvTsvContentScan(outputDir)
+        TestMultipleCardNumbers(outputDir)
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -545,4 +551,329 @@ Public Module SelfTestRunner
               "files=" & String.Join(",", filesAfter) &
               " dirs=" & String.Join(",", dirsAfter))
     End Sub
+    ' ---------- 展開テスト(読み取りテスト) ----------
+
+    ' 無圧縮(Stored)で作る。データがそのまま格納されるため、
+    ' バイト列を直接書き換えてCRC不一致を再現できる。
+    Private Function MakeStoredZip(outputDir As String, fileName As String,
+                                   entries As Dictionary(Of String, Byte())) As String
+        Dim zipPath = Path.Combine(outputDir, fileName)
+        If File.Exists(zipPath) Then File.Delete(zipPath)
+        Using fs As New FileStream(zipPath, FileMode.CreateNew)
+            Using archive As New ZipArchive(fs, ZipArchiveMode.Create, False, Encoding.UTF8)
+                For Each pair In entries
+                    Dim entry = archive.CreateEntry(pair.Key, CompressionLevel.NoCompression)
+                    If Not pair.Key.EndsWith("/") Then
+                        Using stream = entry.Open()
+                            stream.Write(pair.Value, 0, pair.Value.Length)
+                        End Using
+                    End If
+                Next
+            End Using
+        End Using
+        Return zipPath
+    End Function
+
+    Private Function RepeatBytes(text As String, count As Integer) As Byte()
+        Dim one = Encoding.ASCII.GetBytes(text)
+        Dim bytes(count * one.Length - 1) As Byte
+        For i = 0 To count - 1
+            Array.Copy(one, 0, bytes, i * one.Length, one.Length)
+        Next
+        Return bytes
+    End Function
+
+    Private Function IndexOfBytes(haystack As Byte(), needle As Byte()) As Integer
+        For i = 0 To haystack.Length - needle.Length
+            Dim matched = True
+            For j = 0 To needle.Length - 1
+                If haystack(i + j) <> needle(j) Then
+                    matched = False
+                    Exit For
+                End If
+            Next
+            If matched Then Return i
+        Next
+        Return -1
+    End Function
+
+    Private Sub TestZipReadTest(outputDir As String)
+        ' CRC32の既知値("123456789" のCRC32は CBF43926)。
+        Check("展開テスト: CRC32既知値",
+              ZipReadTester.ComputeCrc32(Encoding.ASCII.GetBytes("123456789")) = &HCBF43926UI,
+              "crc32 vector")
+
+        ' 正常ZIPは全件合格。
+        Dim goodZip = MakeZip(outputDir, "ReadTestGood.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/data.bin", "0123456789abcdef"}})
+        Dim good = ZipReadTester.Test(goodZip)
+        Check("展開テスト: 正常ZIPは全件合格",
+              good.FatalError = "" AndAlso good.TotalCount = 2 AndAlso
+              good.PassedCount = 2 AndAlso good.FailedCount = 0 AndAlso good.AllPassed,
+              "total=" & good.TotalCount & " passed=" & good.PassedCount &
+              " fatal=" & good.FatalError)
+        Check("展開テスト: 正常ZIPは点検でも合格情報",
+              ZipInspector.Inspect(goodZip).Findings.Any(
+                  Function(f) f.Category = "展開テスト" AndAlso
+                              f.Severity = FindingSeverity.Info),
+              "no info finding")
+
+        ' データ本体を1バイト壊したZIPは、そのファイルだけ名指しで失敗。
+        Dim uniqueMarker = "READTEST-UNIQUE-CONTENT-0123456789"
+        Dim storedZip = MakeStoredZip(outputDir, "ReadTestStored.zip",
+            New Dictionary(Of String, Byte()) From {
+                {"SampleTool/good.txt", RepeatBytes("GOOD-DATA-", 20)},
+                {"SampleTool/broken.bin", RepeatBytes(uniqueMarker, 10)}})
+        Dim zipBytes = File.ReadAllBytes(storedZip)
+        Dim pos = IndexOfBytes(zipBytes, Encoding.ASCII.GetBytes(uniqueMarker))
+        Check("展開テスト: 破損位置を特定できる", pos >= 0, "marker not found")
+        If pos >= 0 Then
+            zipBytes(pos + 5) = CByte(zipBytes(pos + 5) Xor &HFF)
+            File.WriteAllBytes(storedZip, zipBytes)
+        End If
+        Dim storedInfoBefore = New FileInfo(storedZip)
+        Dim storedLengthBefore = storedInfoBefore.Length
+        Dim storedWriteBefore = storedInfoBefore.LastWriteTimeUtc
+        Dim broken = ZipReadTester.Test(storedZip)
+        Check("展開テスト: CRC不一致を失敗として検出",
+              broken.FatalError = "" AndAlso broken.TotalCount = 2 AndAlso
+              broken.FailedCount = 1 AndAlso Not broken.AllPassed,
+              "total=" & broken.TotalCount & " failed=" & broken.FailedCount &
+              " fatal=" & broken.FatalError)
+        Check("展開テスト: 破損ファイルを名指ししCRC理由を出す",
+              broken.Entries.Any(Function(e) e.FullName = "SampleTool/broken.bin" AndAlso
+                                             Not e.Success AndAlso
+                                             e.ErrorMessage.Contains("CRC32")) AndAlso
+              broken.Entries.Any(Function(e) e.FullName = "SampleTool/good.txt" AndAlso
+                                             e.Success),
+              String.Join(";", broken.Entries.Select(
+                  Function(e) e.FullName & "=" & e.Success & ":" & e.ErrorMessage)))
+        Dim inspected = ZipInspector.Inspect(storedZip)
+        Check("展開テスト: 点検結果に破損ファイルのエラー",
+              inspected.Findings.Any(Function(f) f.Category = "展開テスト" AndAlso
+                                                 f.Severity = FindingSeverity.Error AndAlso
+                                                 f.Target = "SampleTool/broken.bin"),
+              String.Join(";", inspected.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+        Check("展開テスト: レポートに実施結果が入る",
+              ReportWriter.BuildTextReport(inspected).Contains("展開テスト(読み取りテスト)"),
+              "report missing read test")
+        Dim storedInfoAfter = New FileInfo(storedZip)
+        Check("展開テスト: 対象ZIPへ書き込まない",
+              storedInfoAfter.Length = storedLengthBefore AndAlso
+              storedInfoAfter.LastWriteTimeUtc = storedWriteBefore,
+              "zip modified")
+
+        ' 空ZIPとフォルダだけのZIPは対象0件で致命的エラーにしない。
+        Dim emptyPath = Path.Combine(outputDir, "ReadTestEmpty.zip")
+        If File.Exists(emptyPath) Then File.Delete(emptyPath)
+        Using fs As New FileStream(emptyPath, FileMode.CreateNew)
+            Using archive As New ZipArchive(fs, ZipArchiveMode.Create)
+            End Using
+        End Using
+        Dim emptyResult = ZipReadTester.Test(emptyPath)
+        Check("展開テスト: 空ZIPは対象0件",
+              emptyResult.FatalError = "" AndAlso emptyResult.TotalCount = 0 AndAlso
+              emptyResult.FailedCount = 0,
+              "fatal=" & emptyResult.FatalError & " total=" & emptyResult.TotalCount)
+        Dim folderOnly = MakeZip(outputDir, "ReadTestFolders.zip",
+                                 New Dictionary(Of String, String) From {{"folder/", ""}})
+        Dim folderResult = ZipReadTester.Test(folderOnly)
+        Check("展開テスト: フォルダのみは対象0件",
+              folderResult.FatalError = "" AndAlso folderResult.TotalCount = 0,
+              "fatal=" & folderResult.FatalError & " total=" & folderResult.TotalCount)
+
+        ' 末尾を切り落としたZIPはZIP自体の破損としてFatalErrorにする。
+        Dim truncatedPath = Path.Combine(outputDir, "ReadTestTruncated.zip")
+        Dim goodBytes = File.ReadAllBytes(goodZip)
+        Dim truncated(goodBytes.Length - 31) As Byte
+        Array.Copy(goodBytes, truncated, truncated.Length)
+        File.WriteAllBytes(truncatedPath, truncated)
+        Dim truncatedResult = ZipReadTester.Test(truncatedPath)
+        Check("展開テスト: 切り落としたZIPはエラー",
+              truncatedResult.FatalError <> "",
+              "no fatal error")
+        Dim missingResult = ZipReadTester.Test(Path.Combine(outputDir, "存在しない-readtest.zip"))
+        Check("展開テスト: 存在しないZIPはエラー",
+              missingResult.FatalError <> "" AndAlso Not missingResult.AllPassed,
+              "no fatal error")
+    End Sub
+
+Private Sub TestPersonalInfo(outputDir As String)
+        ' 架空の連絡先のみを使う(テスト用カード番号 4242... はLuhn合格の周知のテスト番号)。
+        Dim zip = MakeZip(outputDir, "Personal.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/顧客名簿.csv", "name,note" & vbLf & "dummy,dummy"},
+            {"SampleTool/contact.txt",
+             "連絡先 taro.yamada@sample-company.co.jp 電話 090-1234-5678 〒100-0001" & vbLf &
+             "card 4242424242424242" & vbLf & "マイナンバー 123456789012"},
+            {"SampleTool/public.txt", "連絡先は info@example.com です"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("個人情報: 名簿ファイル名を警告",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("顧客名簿.csv")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+        Check("個人情報: メールアドレスを検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("メールアドレス")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: 電話番号を検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("電話番号らしき")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: 郵便番号を検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("郵便番号")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: カード番号(Luhn合格)をエラー",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("クレジットカード") AndAlso
+                                              f.Severity = FindingSeverity.Error),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: マイナンバー文脈をエラー",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Message.Contains("マイナンバー")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("個人情報: example.comは誤検出しない",
+              Not result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                                  f.Target.EndsWith("public.txt")),
+              String.Join(";", result.Findings.Select(Function(f) f.Target)))
+        Dim report = ReportWriter.BuildTextReport(result)
+        Check("個人情報: レポートに生の値が残らない",
+              Not report.Contains("taro.yamada@sample-company.co.jp") AndAlso
+              Not report.Contains("090-1234-5678") AndAlso
+              Not report.Contains("4242424242424242") AndAlso
+              Not report.Contains("123456789012"),
+              "raw personal value leaked")
+        Check("個人情報: Luhn判定",
+              ZipInspector.LuhnValid("4242424242424242") AndAlso
+              Not ZipInspector.LuhnValid("4242424242424241") AndAlso
+              Not ZipInspector.LuhnValid("123"),
+              "luhn")
+    End Sub
+
+    Private Sub TestCsvTsvContentScan(outputDir As String)
+        ' Codex指摘: CSV/TSVも個人情報の内容スキャン対象にする。
+        ' 架空の連絡先とテスト用カード番号のみを使う。
+        Dim zip = MakeZip(outputDir, "CsvTsv.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/data.csv",
+             "name,mail,tel,card" & vbLf &
+             "dummy,taro.yamada@sample-company.co.jp,090-1234-5678,4242424242424242"},
+            {"SampleTool/data.tsv",
+             "mail" & vbTab & "card" & vbLf &
+             "hanako.sato@sample-company.co.jp" & vbTab & "378282246310005"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("CSV/TSV: CSV内のメールを検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.csv") AndAlso
+                                              f.Message.Contains("メールアドレス")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Check("CSV/TSV: CSV内の電話を検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.csv") AndAlso
+                                              f.Message.Contains("電話番号らしき")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Check("CSV/TSV: CSV内のカード番号をエラー",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.csv") AndAlso
+                                              f.Message.Contains("クレジットカード") AndAlso
+                                              f.Severity = FindingSeverity.Error),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Check("CSV/TSV: TSV内のメールを検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.tsv") AndAlso
+                                              f.Message.Contains("メールアドレス")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Check("CSV/TSV: TSV内のカード番号をエラー",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.tsv") AndAlso
+                                              f.Message.Contains("クレジットカード") AndAlso
+                                              f.Severity = FindingSeverity.Error),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Dim report = ReportWriter.BuildTextReport(result)
+        Check("CSV/TSV: レポートに生の値が残らない",
+              Not report.Contains("taro.yamada@sample-company.co.jp") AndAlso
+              Not report.Contains("4242424242424242") AndAlso
+              Not report.Contains("378282246310005"),
+              "raw personal value leaked")
+    End Sub
+
+    Private Sub TestMultipleCardNumbers(outputDir As String)
+        ' Codex指摘: 空白区切りの複数カード番号が貪欲マッチで32桁化し両方漏れる。
+        ' テスト用番号(4242... / 3782...、いずれもLuhn合格の周知のテスト番号)のみ。
+        Check("カード複数: 空白区切りの2件を個別に検出",
+              ZipInspector.FindCardNumbers("4242424242424242 4242424242424242").Count = 2,
+              String.Join(",", ZipInspector.FindCardNumbers("4242424242424242 4242424242424242")))
+        Check("カード複数: 区切り形式の異なる2件を個別に検出",
+              ZipInspector.FindCardNumbers("4242 4242 4242 4242 378282246310005").Count = 2,
+              String.Join(",", ZipInspector.FindCardNumbers("4242 4242 4242 4242 378282246310005")))
+        Check("カード単独: 空白区切りは1件として検出",
+              ZipInspector.FindCardNumbers("4242 4242 4242 4242").Count = 1 AndAlso
+              ZipInspector.FindCardNumbers("4242 4242 4242 4242")(0) = "4242424242424242",
+              String.Join(",", ZipInspector.FindCardNumbers("4242 4242 4242 4242")))
+        Check("カード単独: ハイフン区切りは1件として検出",
+              ZipInspector.FindCardNumbers("4242-4242-4242-4242").Count = 1 AndAlso
+              ZipInspector.FindCardNumbers("4242-4242-4242-4242")(0) = "4242424242424242",
+              String.Join(",", ZipInspector.FindCardNumbers("4242-4242-4242-4242")))
+        Check("カード複数: 区切りなし32桁は部分一致しない",
+              ZipInspector.FindCardNumbers("42424242424242424242424242424242").Count = 0,
+              String.Join(",", ZipInspector.FindCardNumbers("42424242424242424242424242424242")))
+
+        Dim zip = MakeZip(outputDir, "TwoCards.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/cards.txt", "cards: 4242424242424242 378282246310005"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("カード複数: ZIP点検で2件とも個別に報告",
+              result.Findings.Where(Function(f) f.Category = "個人情報" AndAlso
+                                                  f.Target.EndsWith("cards.txt") AndAlso
+                                                  f.Message.Contains("クレジットカード")).Count() = 2,
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+    End Sub
+
+    Private Sub TestJunkFiles(outputDir As String)
+        Dim zip = MakeZip(outputDir, "Junk.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/debug.log", "dummy"},
+            {"SampleTool/crash.dmp", "dummy"},
+            {"SampleTool/work.swp", "dummy"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("不要ファイル: ログ/ダンプ/スワップを検出",
+              result.Findings.Where(Function(f) f.Message.Contains("不要ファイル")).Count() = 3,
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+    End Sub
+
+    Private Sub TestTreePreview(outputDir As String)
+        Dim zip = MakeZip(outputDir, "Tree.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/sub/data.txt", "dummy"},
+            {"SampleTool/inner.zip", "dummy-not-a-zip"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("階層ツリー: プレビューが生成される",
+              result.TreePreview.Contains("SampleTool/") AndAlso
+              result.TreePreview.Contains("sub/") AndAlso
+              result.TreePreview.Contains("data.txt"),
+              result.TreePreview)
+        Check("階層ツリー: レポートにツリーが入る",
+              ReportWriter.BuildTextReport(result).Contains("フォルダ階層ツリー"),
+              "tree missing in report")
+        Check("入れ子ZIP: 件数を数える",
+              result.NestedArchiveCount = 1,
+              "nested=" & result.NestedArchiveCount)
+        Check("入れ子ZIP: 既存の入れ子指摘(情報)も維持",
+              result.Findings.Any(Function(f) f.Message.Contains("入れ子") AndAlso
+                                              f.Severity = FindingSeverity.Info),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+    End Sub
+
 End Module

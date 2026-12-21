@@ -1,4 +1,4 @@
-Imports System.IO
+﻿Imports System.IO
 Imports System.Text
 
 ' 点検レポートのテキスト/CSV生成。秘密らしき値は点検時点で
@@ -14,6 +14,17 @@ sb.AppendLine("同梱ファイル: " & result.FileCount & "件 / 合計 " &
 FormatBytes(result.TotalBytes))
 sb.AppendLine("結果: エラー " & result.ErrorCount & "件 / 警告 " &
 result.WarningCount & "件 / 情報 " & result.InfoCount & "件")
+If result.ReadTest IsNot Nothing Then
+If result.ReadTest.FatalError <> "" Then
+sb.AppendLine("展開テスト(読み取りテスト): 実施できませんでした(" &
+result.ReadTest.FatalError & ")")
+Else
+sb.AppendLine("展開テスト(読み取りテスト): " & result.ReadTest.TotalCount &
+"件中 " & result.ReadTest.PassedCount & "件合格 / " &
+result.ReadTest.FailedCount & "件失敗" &
+If(result.ReadTest.TotalCount = 0, "(対象ファイルなし)", ""))
+End If
+End If
 sb.AppendLine()
 
 If result.Versions.Count > 0 Then
@@ -38,6 +49,12 @@ If f.Suggestion <> "" Then
 sb.AppendLine(" 直し方候補: " & f.Suggestion)
 End If
 Next
+End If
+If result.TreePreview <> "" Then
+sb.AppendLine("フォルダ階層ツリー(展開後プレビュー):")
+sb.AppendLine(result.TreePreview)
+sb.AppendLine("入れ子圧縮ファイル: " & result.NestedArchiveCount & "件")
+sb.AppendLine()
 End If
 sb.AppendLine()
 sb.AppendLine("※ 本ツールは読み取り専用点検です。ZIPの修正・再圧縮は行いません。")

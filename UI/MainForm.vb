@@ -295,6 +295,10 @@ Public Class MainForm
         SummaryLabel.Text = result.ZipFileName & " : ファイル" & result.FileCount &
             "件 / エラー" & result.ErrorCount & "件 / 警告" & result.WarningCount &
             "件 / 情報" & result.InfoCount & "件"
+        If result.ReadTest IsNot Nothing AndAlso result.ReadTest.FatalError = "" Then
+            SummaryLabel.Text &= " / 展開テスト " & result.ReadTest.PassedCount &
+                "/" & result.ReadTest.TotalCount & "件合格"
+        End If
         SetGridHeaders("重要度", "分類", "対象", "内容", "直し方候補")
         FindingsGrid.Rows.Clear()
         For Each f In result.Findings.
