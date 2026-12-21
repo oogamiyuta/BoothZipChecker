@@ -72,6 +72,8 @@ Public Class InspectionResult
     Public Property FatalError As String = ""
     ' 展開テスト(読み取りテスト)の結果。ZipInspectorがZipReadTesterで埋める。
     Public Property ReadTest As ZipReadTestResult
+    ' フォルダ階層ツリープレビューの結果。ZipInspectorがZipTreePreviewerで埋める。
+    Public Property TreePreview As ZipTreePreviewResult
 
     Public ReadOnly Property ErrorCount As Integer
         Get

@@ -89,6 +89,7 @@ Public Module ZipInspector
         End Try
 
         result.ReadTest = ZipReadTester.Test(zipPath)
+        result.TreePreview = ZipTreePreviewer.Build(result.Entries, result.ZipFileName)
 
         If result.FileCount = 0 Then
             result.Add("構成", FindingSeverity.Error, result.ZipFileName,
@@ -103,6 +104,7 @@ Public Module ZipInspector
         CheckRequiredFiles(result, options)
         CheckVersions(result, textContents, exeVersions, options)
         CheckFolderStructure(result)
+        CheckTreePreview(result)
         CheckContamination(result, options)
         CheckCustomRules(result, options)
         CheckSecrets(result, textContents)
@@ -139,6 +141,21 @@ Public Module ZipInspector
                        "展開テストに合格しました(CRC不一致なし)。",
                        "")
         End If
+    End Sub
+
+    ' ---------- フォルダ階層ツリープレビュー ----------
+
+    ' 展開せずに作った階層ツリーから、二重フォルダ・入れ子ZIP・
+    ' 空フォルダ・深すぎる階層の指摘を取り込む(カテゴリ: 階層プレビュー)。
+    ' 既存の構成チェック(CheckFolderStructure)と対象が一部重なるが、
+    ' こちらはツリー全体(任意の深さの同名フォルダ等)を見る。
+    Private Sub CheckTreePreview(result As InspectionResult)
+        Dim preview = result.TreePreview
+        If preview Is Nothing Then Return
+        For Each issue In preview.Issues
+            result.Add(issue.Category, issue.Severity, issue.Target,
+                       issue.Message, issue.Suggestion)
+        Next
     End Sub
 
     ' ---------- 必須ドキュメント ----------
