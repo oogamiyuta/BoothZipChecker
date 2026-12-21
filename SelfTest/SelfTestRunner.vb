@@ -31,6 +31,7 @@ Public Module SelfTestRunner
         TestCustomRules(outputDir)
         TestZipCompare(outputDir)
         TestZipReadTest(outputDir)
+        TestTreePreview(outputDir)
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -692,6 +693,105 @@ Public Module SelfTestRunner
         Check("展開テスト: 存在しないZIPはエラー",
               missingResult.FatalError <> "" AndAlso Not missingResult.AllPassed,
               "no fatal error")
+    End Sub
+
+    ' ---------- フォルダ階層ツリープレビュー (hub task 305) ----------
+
+    Private Sub TestTreePreview(outputDir As String)
+        ' 正常ZIP: ツリーが作られ、階層プレビューの指摘は出ない。
+        Dim cleanZip = MakeZip(outputDir, "TreeClean.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/data/config.txt", "設定"}})
+        Dim clean = ZipInspector.Inspect(cleanZip)
+        Check("階層プレビュー: 正常ZIPはツリー生成",
+              clean.TreePreview IsNot Nothing AndAlso clean.TreePreview.FileCount = 4 AndAlso
+              clean.TreePreview.MaxDepth = 3,
+              "tree=" & If(clean.TreePreview Is Nothing, "nothing",
+                           clean.TreePreview.MaxDepth & "/" & clean.TreePreview.FileCount))
+        Check("階層プレビュー: 正常ZIPは指摘なし",
+              Not HasFinding(clean, "階層プレビュー"),
+              String.Join(";", clean.Findings.Where(Function(f) f.Category = "階層プレビュー").
+                          Select(Function(f) f.Message)))
+        Check("階層プレビュー: ツリー文字列に罫線とファイル名",
+              clean.TreePreview.TreeText.Contains("├── ") AndAlso
+              clean.TreePreview.TreeText.Contains("config.txt") AndAlso
+              clean.TreePreview.TreeText.Contains("SampleTool/"),
+              clean.TreePreview.TreeText)
+        Check("階層プレビュー: レポートにツリーが入る",
+              ReportWriter.BuildTextReport(clean).Contains("フォルダ階層ツリー") AndAlso
+              ReportWriter.BuildTextReport(clean).Contains("└── "),
+              "report missing tree")
+
+        ' 二重フォルダ(同名の入れ子)・入れ子ZIP・空フォルダをまとめたZIP。
+        Dim dirtyZip = MakeZip(outputDir, "TreeDirty.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/SampleTool/README.txt", "説明"},
+            {"SampleTool/SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/SampleTool/inner.zip", "dummy-not-a-zip"},
+            {"SampleTool/SampleTool/空っぽ/", ""}})
+        Dim dirtyInfoBefore = New FileInfo(dirtyZip)
+        Dim dirtyLengthBefore = dirtyInfoBefore.Length
+        Dim dirtyWriteBefore = dirtyInfoBefore.LastWriteTimeUtc
+        Dim dirty = ZipInspector.Inspect(dirtyZip)
+        Check("階層プレビュー: 同名二重フォルダを警告",
+              dirty.Findings.Any(Function(f) f.Category = "階層プレビュー" AndAlso
+                                             f.Message.Contains("同名フォルダが二重") AndAlso
+                                             f.Severity = FindingSeverity.Warning),
+              String.Join(";", dirty.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("階層プレビュー: 入れ子ZIPを警告",
+              dirty.Findings.Any(Function(f) f.Category = "階層プレビュー" AndAlso
+                                             f.Message.Contains("入れ子ZIP") AndAlso
+                                             f.Target.EndsWith("inner.zip")),
+              String.Join(";", dirty.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("階層プレビュー: 空フォルダを警告",
+              dirty.Findings.Any(Function(f) f.Category = "階層プレビュー" AndAlso
+                                             f.Message.Contains("空フォルダ")),
+              String.Join(";", dirty.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Dim dirtyInfoAfter = New FileInfo(dirtyZip)
+        Check("階層プレビュー: 対象ZIPへ書き込まない",
+              dirtyInfoAfter.Length = dirtyLengthBefore AndAlso
+              dirtyInfoAfter.LastWriteTimeUtc = dirtyWriteBefore,
+              "zip modified")
+
+        ' 深すぎる階層: 9階層のファイルは警告、浅いものは警告しない。
+        Dim deepPath = "SampleTool/a/b/c/d/e/f/g/deep.txt"
+        Dim deepZip = MakeZip(outputDir, "TreeDeep.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {deepPath, "深い"}})
+        Dim deep = ZipInspector.Inspect(deepZip)
+        Check("階層プレビュー: 深すぎる階層を警告",
+              deep.Findings.Any(Function(f) f.Category = "階層プレビュー" AndAlso
+                                            f.Message.Contains("階層が深すぎます") AndAlso
+                                            f.Target = deepPath),
+              String.Join(";", deep.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+        Check("階層プレビュー: 最大階層を数える",
+              deep.TreePreview.MaxDepth = 9, "maxDepth=" & deep.TreePreview.MaxDepth)
+
+        ' 先頭フォルダの中に別名フォルダが1つだけ入っている二重フォルダ。
+        Dim wrappedZip = MakeZip(outputDir, "TreeWrapped.zip", New Dictionary(Of String, String) From {
+            {"Outer/Inner/README.txt", "説明"},
+            {"Outer/Inner/LICENSE.txt", "規約"},
+            {"Outer/Inner/更新履歴.txt", "履歴"}})
+        Dim wrapped = ZipInspector.Inspect(wrappedZip)
+        Check("階層プレビュー: 別名でも二重フォルダを警告",
+              wrapped.Findings.Any(Function(f) f.Category = "階層プレビュー" AndAlso
+                                               f.Message.Contains("二重になっています")),
+              String.Join(";", wrapped.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+
+        ' BuildFromZip単体: 存在しないファイルはFatalError、正常ZIPは読み取り専用。
+        Dim missingPreview = ZipTreePreviewer.BuildFromZip(
+            Path.Combine(outputDir, "存在しない-tree.zip"))
+        Check("階層プレビュー: 存在しないZIPはエラー",
+              missingPreview.FatalError <> "", "no fatal error")
+        Dim directPreview = ZipTreePreviewer.BuildFromZip(cleanZip)
+        Check("階層プレビュー: ZIPから直接ツリー生成",
+              directPreview.FatalError = "" AndAlso directPreview.FileCount = 4 AndAlso
+              directPreview.TreeText.Contains("README.txt"),
+              "fatal=" & directPreview.FatalError)
     End Sub
 
 End Module

@@ -26,6 +26,13 @@ If(result.ReadTest.TotalCount = 0, "(対象ファイルなし)", ""))
 End If
 End If
 sb.AppendLine()
+If result.TreePreview IsNot Nothing Then
+sb.AppendLine("フォルダ階層ツリー (最大階層 " & result.TreePreview.MaxDepth &
+" / フォルダ " & result.TreePreview.FolderCount & "件 / ファイル " &
+result.TreePreview.FileCount & "件):")
+sb.AppendLine(result.TreePreview.TreeText)
+sb.AppendLine()
+End If
 
 If result.Versions.Count > 0 Then
 sb.AppendLine("")
