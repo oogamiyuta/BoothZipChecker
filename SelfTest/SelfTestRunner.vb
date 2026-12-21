@@ -34,6 +34,8 @@ Public Module SelfTestRunner
         TestPersonalInfo(outputDir)
         TestJunkFiles(outputDir)
         TestTreePreview(outputDir)
+        TestCsvTsvContentScan(outputDir)
+        TestMultipleCardNumbers(outputDir)
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -750,6 +752,89 @@ Private Sub TestPersonalInfo(outputDir As String)
               Not ZipInspector.LuhnValid("4242424242424241") AndAlso
               Not ZipInspector.LuhnValid("123"),
               "luhn")
+    End Sub
+
+    Private Sub TestCsvTsvContentScan(outputDir As String)
+        ' Codex指摘: CSV/TSVも個人情報の内容スキャン対象にする。
+        ' 架空の連絡先とテスト用カード番号のみを使う。
+        Dim zip = MakeZip(outputDir, "CsvTsv.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/data.csv",
+             "name,mail,tel,card" & vbLf &
+             "dummy,taro.yamada@sample-company.co.jp,090-1234-5678,4242424242424242"},
+            {"SampleTool/data.tsv",
+             "mail" & vbTab & "card" & vbLf &
+             "hanako.sato@sample-company.co.jp" & vbTab & "378282246310005"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("CSV/TSV: CSV内のメールを検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.csv") AndAlso
+                                              f.Message.Contains("メールアドレス")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Check("CSV/TSV: CSV内の電話を検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.csv") AndAlso
+                                              f.Message.Contains("電話番号らしき")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Check("CSV/TSV: CSV内のカード番号をエラー",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.csv") AndAlso
+                                              f.Message.Contains("クレジットカード") AndAlso
+                                              f.Severity = FindingSeverity.Error),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Check("CSV/TSV: TSV内のメールを検出",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.tsv") AndAlso
+                                              f.Message.Contains("メールアドレス")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Check("CSV/TSV: TSV内のカード番号をエラー",
+              result.Findings.Any(Function(f) f.Category = "個人情報" AndAlso
+                                              f.Target.EndsWith("data.tsv") AndAlso
+                                              f.Message.Contains("クレジットカード") AndAlso
+                                              f.Severity = FindingSeverity.Error),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target & ":" & f.Message)))
+        Dim report = ReportWriter.BuildTextReport(result)
+        Check("CSV/TSV: レポートに生の値が残らない",
+              Not report.Contains("taro.yamada@sample-company.co.jp") AndAlso
+              Not report.Contains("4242424242424242") AndAlso
+              Not report.Contains("378282246310005"),
+              "raw personal value leaked")
+    End Sub
+
+    Private Sub TestMultipleCardNumbers(outputDir As String)
+        ' Codex指摘: 空白区切りの複数カード番号が貪欲マッチで32桁化し両方漏れる。
+        ' テスト用番号(4242... / 3782...、いずれもLuhn合格の周知のテスト番号)のみ。
+        Check("カード複数: 空白区切りの2件を個別に検出",
+              ZipInspector.FindCardNumbers("4242424242424242 4242424242424242").Count = 2,
+              String.Join(",", ZipInspector.FindCardNumbers("4242424242424242 4242424242424242")))
+        Check("カード複数: 区切り形式の異なる2件を個別に検出",
+              ZipInspector.FindCardNumbers("4242 4242 4242 4242 378282246310005").Count = 2,
+              String.Join(",", ZipInspector.FindCardNumbers("4242 4242 4242 4242 378282246310005")))
+        Check("カード単独: 空白区切りは1件として検出",
+              ZipInspector.FindCardNumbers("4242 4242 4242 4242").Count = 1 AndAlso
+              ZipInspector.FindCardNumbers("4242 4242 4242 4242")(0) = "4242424242424242",
+              String.Join(",", ZipInspector.FindCardNumbers("4242 4242 4242 4242")))
+        Check("カード単独: ハイフン区切りは1件として検出",
+              ZipInspector.FindCardNumbers("4242-4242-4242-4242").Count = 1 AndAlso
+              ZipInspector.FindCardNumbers("4242-4242-4242-4242")(0) = "4242424242424242",
+              String.Join(",", ZipInspector.FindCardNumbers("4242-4242-4242-4242")))
+        Check("カード複数: 区切りなし32桁は部分一致しない",
+              ZipInspector.FindCardNumbers("42424242424242424242424242424242").Count = 0,
+              String.Join(",", ZipInspector.FindCardNumbers("42424242424242424242424242424242")))
+
+        Dim zip = MakeZip(outputDir, "TwoCards.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/cards.txt", "cards: 4242424242424242 378282246310005"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("カード複数: ZIP点検で2件とも個別に報告",
+              result.Findings.Where(Function(f) f.Category = "個人情報" AndAlso
+                                                  f.Target.EndsWith("cards.txt") AndAlso
+                                                  f.Message.Contains("クレジットカード")).Count() = 2,
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Message)))
     End Sub
 
     Private Sub TestJunkFiles(outputDir As String)

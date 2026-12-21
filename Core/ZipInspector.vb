@@ -15,7 +15,8 @@ Public Module ZipInspector
 
     Private ReadOnly TextExtensions As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
         ".txt", ".md", ".json", ".xml", ".config", ".ini", ".cfg", ".yml", ".yaml",
-        ".vb", ".cs", ".ps1", ".bat", ".cmd", ".env", ".toml", ".properties", ".iss"}
+        ".vb", ".cs", ".ps1", ".bat", ".cmd", ".env", ".toml", ".properties", ".iss",
+        ".csv", ".tsv"}
 
     Private Const MaxTextScanBytes As Long = 2L * 1024 * 1024
     Private Const MaxExeVersionBytes As Long = 300L * 1024 * 1024
@@ -794,14 +795,11 @@ Public Module ZipInspector
                 Exit For
             Next
             ' カード番号らしき数字列はLuhn検査を通ったものだけ警告する。
-            For Each m As Match In Regex.Matches(text, "\d[\d \-]{12,}\d")
-                Dim digits = New String(m.Value.Where(Function(c) Char.IsDigit(c)).ToArray())
-                If digits.Length >= 13 AndAlso digits.Length <= 16 AndAlso LuhnValid(digits) Then
-                    result.Add("個人情報", FindingSeverity.Error, pair.Key,
-                               "クレジットカード番号らしき数字列があります: " & MaskSecret(digits),
-                               "実物の番号なら直ちに削除してください。テスト用の番号ならその旨を明記してください。")
-                    Exit For
-                End If
+            ' 番号ごとに個別に報告する(複数あっても1件目で止めない)。
+            For Each digits In FindCardNumbers(text)
+                result.Add("個人情報", FindingSeverity.Error, pair.Key,
+                           "クレジットカード番号らしき数字列があります: " & MaskSecret(digits),
+                           "実物の番号なら直ちに削除してください。テスト用の番号ならその旨を明記してください。")
             Next
             ' マイナンバー文脈: キーワードと同じ行にある12桁の数字列。
             For Each line In text.Split({vbLf, vbCr}, StringSplitOptions.RemoveEmptyEntries)
@@ -815,6 +813,29 @@ Public Module ZipInspector
             Next
         Next
     End Sub
+
+    ' カード番号候補を1件ずつ切り出す正規表現。
+    ' 数字の総数を13-16桁に制限するのが要点: 無制限の貪欲マッチだと
+    ' 空白区切りで並んだ複数の番号(例 "4242... 4242...")を1つの
+    ' 32桁として飲み込み、桁数超過で両方とも漏れてしまう。
+    ' 単一番号内の空白・ハイフン区切り(4桁ずつ等)は従来どおり許す。
+    ' 前後に数字が続く長い数字列からは部分一致しない(境界で弾く)。
+    Private ReadOnly CardNumberRegex As New Regex(
+        "(?<!\d)(?:\d[ \-]?){12,15}\d(?!\d)",
+        RegexOptions.Compiled)
+
+    ' テキスト中のカード番号らしき数字列(数字のみ、Luhn合格)を出現順に返す。
+    Public Function FindCardNumbers(text As String) As List(Of String)
+        Dim found As New List(Of String)()
+        If String.IsNullOrEmpty(text) Then Return found
+        For Each m As Match In CardNumberRegex.Matches(text)
+            Dim digits = New String(m.Value.Where(Function(c) Char.IsDigit(c)).ToArray())
+            If digits.Length >= 13 AndAlso digits.Length <= 16 AndAlso LuhnValid(digits) Then
+                found.Add(digits)
+            End If
+        Next
+        Return found
+    End Function
 
     Public Function LuhnValid(digits As String) As Boolean
         If digits.Length < 13 OrElse Not digits.All(Function(c) Char.IsDigit(c)) Then Return False
@@ -837,6 +858,13 @@ Public Module ZipInspector
     ' 展開後の階層をテキストツリーにする。読み取り専用で展開はしない。
     Public Function BuildTreePreview(entries As List(Of ZipEntryInfo)) As String
         Dim sb As New StringBuilder()
+        ' ディレクトリのパスの集合を事前に1回だけ構築する。
+        ' 以前は葉の判定のたびに entries.Any で全件走査していたため
+        ' エントリ数の二乗に比例する時間がかかっていた(N²問題)。
+        Dim directoryPaths As New HashSet(Of String)(
+            entries.Where(Function(e) e.IsDirectory).
+                    Select(Function(e) e.FullName.TrimEnd("/"c)),
+            StringComparer.OrdinalIgnoreCase)
         Dim sorted = entries.Select(Function(e) e.FullName.TrimEnd("/"c)).
             Where(Function(p) p <> "").
             OrderBy(Function(p) p, StringComparer.OrdinalIgnoreCase).ToList()
@@ -847,7 +875,7 @@ Public Module ZipInspector
                 Dim partialPath = String.Join("/", parts.Take(depth + 1))
                 If Not shown.Add(partialPath) Then Continue For
                 Dim isFileLeaf = (depth = parts.Length - 1) AndAlso
-                    Not entries.Any(Function(e) e.FullName.TrimEnd("/"c) = path AndAlso e.IsDirectory)
+                    Not directoryPaths.Contains(path)
                 For d = 0 To depth - 1
                     sb.Append("│  ")
                 Next
