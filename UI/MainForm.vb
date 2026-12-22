@@ -1,4 +1,4 @@
-Imports System.Drawing
+﻿Imports System.Drawing
 Imports System.IO
 Imports System.Windows.Forms
 
@@ -25,7 +25,7 @@ Public Class MainForm
         StartPosition = FormStartPosition.CenterScreen
         AllowDrop = True
 
-        Dim topPanel As New Panel With {.Dock = DockStyle.Top, .Height = 220, .Padding = New Padding(10)}
+        Dim topPanel As New Panel With {.Dock = DockStyle.Top, .Height = 254, .Padding = New Padding(10)}
         Dim guide As New Label With {
             .Text = "出品予定ZIPを選ぶか、ドラッグ&ドロップしてください(読み取り専用)。" &
                     "2件まとめて落とすと版違い点検になります。",
@@ -78,11 +78,24 @@ Public Class MainForm
         AddHandler exportCompareCsvButton.Click, Sub() ExportCompareReport(csv:=True)
         compareExportRow.Controls.AddRange({exportCompareTextButton, exportCompareCsvButton})
 
+        ' Hub485: 点検済みZIPの構成リストを商品説明用にコピーする行。
+        Dim listRow As New FlowLayoutPanel With {
+            .Dock = DockStyle.Top, .Height = 34, .Padding = New Padding(0, 4, 0, 0),
+            .WrapContents = False}
+        Dim copyTextListButton As New Button With {
+            .Text = "構成リストをコピー(テキスト)", .Width = 190, .Height = 28}
+        AddHandler copyTextListButton.Click, Sub() CopyContentsList(markdown:=False)
+        Dim copyMarkdownListButton As New Button With {
+            .Text = "構成リストをコピー(Markdown)", .Width = 200, .Height = 28}
+        AddHandler copyMarkdownListButton.Click, Sub() CopyContentsList(markdown:=True)
+        listRow.Controls.AddRange({copyTextListButton, copyMarkdownListButton})
+
         ' Dock=Topは後から追加したものが上になるため、逆順に追加する。
         topPanel.Controls.Add(compareExportRow)
         topPanel.Controls.Add(compareRow)
         topPanel.Controls.Add(CompareZipPathBox)
         topPanel.Controls.Add(compareGuide)
+        topPanel.Controls.Add(listRow)
         topPanel.Controls.Add(buttonRow)
         topPanel.Controls.Add(ZipPathBox)
         topPanel.Controls.Add(guide)
@@ -344,6 +357,35 @@ Public Class MainForm
                                 MessageBoxButtons.OK, MessageBoxIcon.Information)
             End If
         End Using
+    End Sub
+
+    ' Hub485: 構成リストを生成してクリップボードへコピーし、
+    ' 生成結果をレポート欄にも表示する(貼り付け前に目で確認できる)。
+    Private Sub CopyContentsList(markdown As Boolean)
+        If LastResult Is Nothing Then
+            MessageBox.Show(Me, "先に点検を実行してください。", "確認",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Try
+            Dim content = If(markdown,
+                             ContentsListBuilder.BuildMarkdownList(LastResult),
+                             ContentsListBuilder.BuildTextList(LastResult))
+            Clipboard.SetText(content)
+            ReportBox.Text = content.Replace(vbLf, vbCrLf)
+            SummaryLabel.Text = "構成リストをコピーしました(" &
+                If(markdown, "Markdown", "テキスト") & "形式 / ファイル" &
+                ContentsListBuilder.FileEntries(LastResult).Count & "件 / 合計 " &
+                ContentsListBuilder.FormatSize(
+                    ContentsListBuilder.TotalBytes(LastResult)) & ")"
+        Catch ex As Exception
+            Dim logPath = Diagnostics.SaveCrashLog(ex)
+            MessageBox.Show(Me, "構成リストのコピーに失敗しました。" & vbLf &
+                            ex.Message & vbLf & vbLf &
+                            "クラッシュログ: " &
+                            If(String.IsNullOrEmpty(logPath), "(保存できませんでした)", logPath),
+                            "エラー", MessageBoxButtons.OK, MessageBoxIcon.Error)
+        End Try
     End Sub
 
     Private Sub ExportCompareReport(csv As Boolean)
