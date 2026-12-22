@@ -76,10 +76,15 @@ Public Module ContentsListBuilder
         Return sb.ToString()
     End Function
 
-    ' Markdown表のセル内で表が壊れないよう、区切り文字と改行を逃がす。
+    ' Markdown表のセル内で表が壊れたり、ファイル名中の記号が装飾として
+    ' 解釈されたりしないよう、区切り文字と改行とインライン記法の記号を逃がす。
     Public Function EscapeMarkdownCell(value As String) As String
         Dim v = If(value, "")
         v = v.Replace(vbCr, " ").Replace(vbLf, " ")
-        Return v.Replace("|", "\|")
+        v = v.Replace("\", "\\")
+        For Each ch In {"`", "*", "_", "[", "]", "|", "<", ">"}
+            v = v.Replace(ch, "\" & ch)
+        Next
+        Return v
     End Function
 End Module

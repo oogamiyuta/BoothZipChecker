@@ -927,6 +927,10 @@ Private Sub TestPersonalInfo(outputDir As String)
               md.Contains("a\|b.txt") AndAlso
               ContentsListBuilder.EscapeMarkdownCell("a|b") = "a\|b",
               md)
+        Check("構成リスト(Markdown): アンダースコア等の記法記号もエスケープされる",
+              ContentsListBuilder.EscapeMarkdownCell("__init__.py") = "\_\_init\_\_.py" AndAlso
+              ContentsListBuilder.EscapeMarkdownCell("a`b*c") = "a\`b\*c",
+              ContentsListBuilder.EscapeMarkdownCell("__init__.py"))
         Dim empty = New InspectionResult With {.ZipFileName = "Empty.zip"}
         Check("構成リスト: 空ZIPでも生成できる",
               ContentsListBuilder.BuildTextList(empty).Contains("(ファイルはありません)") AndAlso
