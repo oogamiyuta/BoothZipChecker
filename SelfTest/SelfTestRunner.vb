@@ -36,6 +36,7 @@ Public Module SelfTestRunner
         TestTreePreview(outputDir)
         TestCsvTsvContentScan(outputDir)
         TestMultipleCardNumbers(outputDir)
+        TestContentsList()
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -874,6 +875,67 @@ Private Sub TestPersonalInfo(outputDir As String)
               result.Findings.Any(Function(f) f.Message.Contains("入れ子") AndAlso
                                               f.Severity = FindingSeverity.Info),
               String.Join(";", result.Findings.Select(Function(f) f.Message)))
+    End Sub
+
+
+    ' Hub485/323: 構成リスト(テキスト/Markdown)の生成検証。
+    Private Sub TestContentsList()
+        Dim result As New InspectionResult With {.ZipFileName = "SampleTool_v1.2.0.zip"}
+        result.Entries.Add(New ZipEntryInfo With {
+            .FullName = "SampleTool/", .Name = "", .Length = 0, .IsDirectory = True})
+        result.Entries.Add(New ZipEntryInfo With {
+            .FullName = "SampleTool/SampleTool.exe", .Name = "SampleTool.exe", .Length = 1024})
+        result.Entries.Add(New ZipEntryInfo With {
+            .FullName = "SampleTool/README.txt", .Name = "README.txt", .Length = 512})
+        result.Entries.Add(New ZipEntryInfo With {
+            .FullName = "SampleTool/a|b.txt", .Name = "a|b.txt", .Length = 0})
+
+        Check("構成リスト: フォルダを除き3件", ContentsListBuilder.FileEntries(result).Count = 3,
+              "count=" & ContentsListBuilder.FileEntries(result).Count)
+        Check("構成リスト: 合計は1536B", ContentsListBuilder.TotalBytes(result) = 1536,
+              "total=" & ContentsListBuilder.TotalBytes(result))
+        Check("構成リスト: バイト数生表記は桁区切り付き",
+              ContentsListBuilder.FormatRawBytes(0) = "0 B" AndAlso
+              ContentsListBuilder.FormatRawBytes(512) = "512 B" AndAlso
+              ContentsListBuilder.FormatRawBytes(1536) = "1,536 B" AndAlso
+              ContentsListBuilder.FormatRawBytes(1234567) = "1,234,567 B",
+              ContentsListBuilder.FormatRawBytes(1234567))
+        Check("構成リスト: サイズ整形 0B/512B/1.0KB",
+              ContentsListBuilder.FormatSize(0) = "0 B" AndAlso
+              ContentsListBuilder.FormatSize(512) = "512 B" AndAlso
+              ContentsListBuilder.FormatSize(1024) = "1.0 KB" AndAlso
+              ContentsListBuilder.FormatSize(1536) = "1.5 KB",
+              ContentsListBuilder.FormatSize(1536))
+        Dim textList = ContentsListBuilder.BuildTextList(result)
+        Check("構成リスト(テキスト): 見出しと対象ZIPと合計を含む",
+              textList.Contains("【同梱ファイル一覧】") AndAlso
+              textList.Contains("SampleTool_v1.2.0.zip") AndAlso
+              textList.Contains("合計: 3件 / 1.5 KB (1,536 B)"),
+              textList)
+        Check("構成リスト(テキスト): パス順でファイル行を含む",
+              textList.Contains("- SampleTool/README.txt (512 B)") AndAlso
+              textList.IndexOf("README.txt") < textList.IndexOf("SampleTool.exe"),
+              textList)
+        Dim md = ContentsListBuilder.BuildMarkdownList(result)
+        Check("構成リスト(Markdown): 表ヘッダーと行と合計行を含む",
+              md.Contains("| ファイル名 | サイズ |") AndAlso
+              md.Contains("| SampleTool/README.txt | 512 B (512 B) |") AndAlso
+              md.Contains("| SampleTool/SampleTool.exe | 1.0 KB (1,024 B) |") AndAlso
+              md.Contains("| **合計 (3件)** | **1.5 KB (1,536 B)** |"),
+              md)
+        Check("構成リスト(Markdown): パイプはエスケープされる",
+              md.Contains("a\|b.txt") AndAlso
+              ContentsListBuilder.EscapeMarkdownCell("a|b") = "a\|b",
+              md)
+        Check("構成リスト(Markdown): アンダースコア等の記法記号もエスケープされる",
+              ContentsListBuilder.EscapeMarkdownCell("__init__.py") = "\_\_init\_\_.py" AndAlso
+              ContentsListBuilder.EscapeMarkdownCell("a`b*c") = "a\`b\*c",
+              ContentsListBuilder.EscapeMarkdownCell("__init__.py"))
+        Dim empty = New InspectionResult With {.ZipFileName = "Empty.zip"}
+        Check("構成リスト: 空ZIPでも生成できる",
+              ContentsListBuilder.BuildTextList(empty).Contains("(ファイルはありません)") AndAlso
+              ContentsListBuilder.BuildMarkdownList(empty).Contains("合計 (0件)"),
+              ContentsListBuilder.BuildTextList(empty))
     End Sub
 
 End Module
