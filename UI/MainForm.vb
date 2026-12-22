@@ -367,6 +367,12 @@ Public Class MainForm
                             MessageBoxButtons.OK, MessageBoxIcon.Information)
             Return
         End If
+        If LastResult.FatalError <> "" Then
+            MessageBox.Show(Me, "点検が正常に完了していないため、構成リストは作れません。" & vbLf &
+                            LastResult.FatalError, "確認",
+                            MessageBoxButtons.OK, MessageBoxIcon.Warning)
+            Return
+        End If
         Try
             Dim content = If(markdown,
                              ContentsListBuilder.BuildMarkdownList(LastResult),
