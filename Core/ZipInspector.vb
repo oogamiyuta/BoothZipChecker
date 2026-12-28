@@ -102,6 +102,7 @@ Public Module ZipInspector
 
         CheckDocuments(result)
         CheckRequiredFiles(result, options)
+        CheckBundledFiles(result, options)
         CheckVersions(result, textContents, exeVersions, options)
         CheckFolderStructure(result)
         CheckContamination(result, options)
@@ -201,6 +202,45 @@ Public Module ZipInspector
                            "プリセットの必須ファイル「" & pattern.Trim() & "」が見つかりません。",
                            "同梱漏れでないか確認し、不要ならプリセットから外してください。")
             End If
+        Next
+    End Sub
+
+    ' ---------- 必須同梱ファイルと空ファイル (hub 354) ----------
+
+    ' 必須同梱ファイル(既定: README / 利用規約・ライセンス)の有無と、
+    ' 空ファイル(0バイト)を点検する。パターン一覧は
+    ' InspectionOptions.BundledRequiredPatterns で編集できる。
+    Private Sub CheckBundledFiles(result As InspectionResult, options As InspectionOptions)
+        Dim fileNames = result.Entries.Where(Function(e) Not e.IsDirectory).
+            Select(Function(e) e.Name).ToList()
+        For Each patternEntry In options.BundledRequiredPatterns
+            If String.IsNullOrWhiteSpace(patternEntry) Then Continue For
+            Dim label = patternEntry.Trim()
+            Dim alternatives As String() = {label}
+            Dim colon = label.IndexOf(":"c)
+            If colon > 0 Then
+                alternatives = label.Substring(colon + 1).Split("|"c)
+                label = label.Substring(0, colon).Trim()
+            End If
+            Dim found = fileNames.Any(Function(n) alternatives.Any(
+                Function(a) a.Trim() <> "" AndAlso
+                            n.IndexOf(a.Trim(), StringComparison.OrdinalIgnoreCase) >= 0))
+            If Not found Then
+                result.Add("必須同梱", FindingSeverity.Warning, "(ZIP全体)",
+                           "必須同梱ファイル「" & label & "」が見つかりません。",
+                           "同梱漏れでないか確認してください。不要な種類なら" &
+                           "点検オプション(BundledRequiredPatterns)から外せます。")
+            End If
+        Next
+
+        For Each entry In result.Entries.Where(Function(e) Not e.IsDirectory AndAlso
+                                                       e.Length = 0)
+            Dim lower = entry.Name.ToLowerInvariant()
+            If lower = ".gitkeep" OrElse lower = ".keep" Then Continue For
+            result.Add("空ファイル", FindingSeverity.Warning, entry.FullName,
+                       "空ファイル(0バイト)が入っています。",
+                       "中身の入れ忘れや書き出し失敗でないか確認してください。" &
+                       "意図した空ファイルならREADMEに理由を書いてください。")
         Next
     End Sub
 

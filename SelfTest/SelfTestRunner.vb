@@ -26,6 +26,7 @@ Public Module SelfTestRunner
         TestBrokenZip(outputDir)
         TestReportsAndHelpers(outputDir)
         TestOptions(outputDir)
+        TestBundledFiles(outputDir)
         TestContaminationSeverity(outputDir)
         TestWindowsPaths(outputDir)
         TestCustomRules(outputDir)
@@ -416,6 +417,62 @@ Public Module SelfTestRunner
               Not ZipInspector.GlobMatch("*.pdb", "a/b.dll"),
               "glob match")
     End Sub
+    ' Hub354: 必須同梱ファイルの有無と空ファイルの点検。
+    Private Sub TestBundledFiles(outputDir As String)
+        Dim zip = MakeZip(outputDir, "Bundled.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/tool.exe", "MZ-dummy"},
+            {"SampleTool/empty.dat", ""}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("必須同梱: README欠落を警告",
+              result.Findings.Any(Function(f) f.Category = "必須同梱" AndAlso
+                                              f.Severity = FindingSeverity.Warning AndAlso
+                                              f.Message.Contains("README")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("必須同梱: 利用規約/ライセンス欠落を警告",
+              result.Findings.Any(Function(f) f.Category = "必須同梱" AndAlso
+                                              f.Message.Contains("利用規約/ライセンス")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("空ファイル: 0バイトを警告",
+              result.Findings.Any(Function(f) f.Category = "空ファイル" AndAlso
+                                              f.Severity = FindingSeverity.Warning AndAlso
+                                              f.Target.EndsWith("empty.dat")),
+              String.Join(";", result.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+
+        Dim clean = MakeZip(outputDir, "BundledClean.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/利用規約.txt", "規約"},
+            {"SampleTool/tool.exe", "MZ-dummy"}})
+        Dim cleanResult = ZipInspector.Inspect(clean)
+        Check("必須同梱: 揃っていれば警告なし",
+              Not HasFinding(cleanResult, "必須同梱"),
+              String.Join(";", cleanResult.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("空ファイル: なければ警告なし",
+              Not HasFinding(cleanResult, "空ファイル"),
+              String.Join(";", cleanResult.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+
+        ' パターンを差し替えると、その種類だけが必須になる。
+        Dim customOptions As New InspectionOptions()
+        customOptions.BundledRequiredPatterns.Clear()
+        customOptions.BundledRequiredPatterns.Add("独自マニュアル:マニュアル")
+        Dim custom = ZipInspector.Inspect(clean, customOptions)
+        Check("必須同梱: 編集したパターンの欠落を警告",
+              custom.Findings.Any(Function(f) f.Category = "必須同梱" AndAlso
+                                              f.Message.Contains("独自マニュアル")),
+              String.Join(";", custom.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Dim withManual = MakeZip(outputDir, "BundledManual.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/マニュアル.pdf", "dummy"},
+            {"SampleTool/tool.exe", "MZ-dummy"}})
+        Dim manualResult = ZipInspector.Inspect(withManual, customOptions)
+        Check("必須同梱: 編集したパターンがあれば警告なし",
+              Not HasFinding(manualResult, "必須同梱"),
+              String.Join(";", manualResult.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("必須同梱: 既定パターンの内容",
+              InspectionOptions.DefaultBundledRequiredPatterns.Length = 2 AndAlso
+              InspectionOptions.DefaultBundledRequiredPatterns(0).StartsWith("README:") AndAlso
+              InspectionOptions.DefaultBundledRequiredPatterns(1).Contains("利用規約"),
+              "defaults changed")
+    End Sub
+
     Private Sub TestZipCompare(outputDir As String)
         ' 旧版(左)と新版(右)。最上位フォルダ名だけが版数で違う。
         Dim leftZip = MakeZip(outputDir, "CompareOld_v1.0.0.zip", New Dictionary(Of String, String) From {
