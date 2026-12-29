@@ -13,6 +13,21 @@ Public Module ZipInspector
         "(?<![0-9])v?(\d+\.\d+(?:\.\d+){0,2})(?![0-9])",
         RegexOptions.IgnoreCase Or RegexOptions.Compiled)
 
+    ' ファイル名等で使うアンダースコア区切り表記(例: v1_2_0)。
+    ' ハイフン区切りは日付(2026-12-30)と区別できないため対象にしない。
+    Private ReadOnly UnderscoreVersionRegex As New Regex(
+        "(?<![0-9])v?(\d+)_(\d+)(?:_(\d+))?(?:_(\d+))?(?![0-9_])",
+        RegexOptions.IgnoreCase Or RegexOptions.Compiled)
+
+    ' 説明書本文のラベル付き表記(例: バージョン: 1.2.0 / Version 1.2 /
+    ' Ver.1.2 / 第1.2版)。ラベルなしの数字列は履歴や日付と混同しやすいため、
+    ' 本文全体(冒頭以外)を探すのはラベル付きだけにする。
+    Private ReadOnly LabeledVersionRegex As New Regex(
+        "(?:バージョン|版数|version|ver\.?)[\s:：]*v?(\d+\.\d+(?:\.\d+){0,2})\s*版?" &
+        "|第\s*v?(\d+\.\d+(?:\.\d+){0,2})\s*版" &
+        "|(?:バージョン|版数|version|ver\.?)[\s:：]*v?(\d+_\d+(?:_\d+){0,2})",
+        RegexOptions.IgnoreCase Or RegexOptions.Compiled)
+
     Private ReadOnly TextExtensions As New HashSet(Of String)(StringComparer.OrdinalIgnoreCase) From {
         ".txt", ".md", ".json", ".xml", ".config", ".ini", ".cfg", ".yml", ".yaml",
         ".vb", ".cs", ".ps1", ".bat", ".cmd", ".env", ".toml", ".properties", ".iss",
@@ -218,17 +233,44 @@ Public Module ZipInspector
         For Each folder In topFolders
             AddVersionMentions(result, "トップフォルダ名", folder)
         Next
+        ' ZIP側(ZIP名+最上位フォルダ名)の表記。説明書側との照合に使う。
+        Dim zipSide = result.Versions.ToList()
 
+        ' 説明書側の表記(README/説明書等の冒頭と、txt/mdのラベル付き表記)。
+        Dim manualSide As New List(Of VersionMention)
         For Each entry In result.Entries.Where(Function(e) Not e.IsDirectory)
-            If IsReadmeName(entry.Name) OrElse IsChangelogName(entry.Name) Then
+            Dim ext = Path.GetExtension(entry.Name)
+            Dim isTxtMd = ext.Equals(".txt", StringComparison.OrdinalIgnoreCase) OrElse
+                          ext.Equals(".md", StringComparison.OrdinalIgnoreCase)
+            If IsReadmeName(entry.Name) OrElse IsChangelogName(entry.Name) OrElse
+               IsManualDocumentName(entry.Name) Then
                 Dim text As String = Nothing
                 If textContents.TryGetValue(entry.FullName, text) Then
                     ' 先頭付近の版数表記だけを見る(履歴の旧版数と混同しないため)。
                     Dim head = If(text.Length > 2000, text.Substring(0, 2000), text)
+                    Dim before = result.Versions.Count
                     AddVersionMentions(result, entry.Name & " の冒頭", head)
+                    If Not IsChangelogName(entry.Name) Then
+                        manualSide.AddRange(result.Versions.Skip(before))
+                    End If
                 End If
             End If
-            Dim ext = Path.GetExtension(entry.Name)
+            ' 説明書(txt/mdのみ対象)の本文全体からラベル付き表記を拾う。
+            ' 更新履歴(旧版の列挙)と利用規約(ライセンス自体の版数)は対象外。
+            If isTxtMd AndAlso Not IsChangelogName(entry.Name) AndAlso
+               Not IsEulaName(entry.Name) Then
+                Dim text As String = Nothing
+                If textContents.TryGetValue(entry.FullName, text) Then
+                    For Each v In ExtractLabeledVersions(text)
+                        Dim source = entry.Name & " の版数表記"
+                        If Not result.Versions.Any(Function(x) x.Source = source AndAlso x.Version = v) Then
+                            Dim mention = New VersionMention With {.Source = source, .Version = v}
+                            result.Versions.Add(mention)
+                            manualSide.Add(mention)
+                        End If
+                    Next
+                End If
+            End If
             If ext.Equals(".exe", StringComparison.OrdinalIgnoreCase) OrElse
                ext.Equals(".msi", StringComparison.OrdinalIgnoreCase) Then
                 AddVersionMentions(result, "exe/インストーラー名(" & entry.FullName & ")", entry.Name)
@@ -251,6 +293,25 @@ Public Module ZipInspector
                        "古い表記が残っていないか確認し、すべて同じ版数にそろえてください。")
         End If
 
+        ' ZIP名・フォルダ名と説明書の照合(表記ゆれは正規化してから比べる)。
+        If zipSide.Count > 0 AndAlso manualSide.Count > 0 Then
+            Dim zipVersions = zipSide.Select(Function(v) v.Version).
+                Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+            Dim mismatched = manualSide.
+                Where(Function(v) Not zipVersions.Contains(v.Version, StringComparer.OrdinalIgnoreCase)).
+                ToList()
+            If mismatched.Count > 0 Then
+                Dim detail = String.Join(" / ", mismatched.
+                    Select(Function(v) v.Source & ": " & v.Version))
+                result.Add("版数", FindingSeverity.Warning, "(ZIP全体)",
+                           "説明書のバージョン表記がZIPファイル名・フォルダ名と" &
+                           "食い違っています(ZIP側: " & String.Join(", ", zipVersions) &
+                           " / 説明書側: " & detail & ")。",
+                           "説明書に古い版数の表記が残っていないか確認し、" &
+                           "ZIP名・フォルダ名と同じ版数にそろえてください。")
+            End If
+        End If
+
         If Not String.IsNullOrWhiteSpace(options.ExpectedVersion) Then
             Dim expected = NormalizeVersion(options.ExpectedVersion.Trim())
             If distinct.Count > 0 AndAlso Not distinct.Contains(expected) Then
@@ -262,20 +323,105 @@ Public Module ZipInspector
         End If
     End Sub
 
+    ' 説明書らしいファイル名か(txt/md形式のみ対象)。
+    ' README/更新履歴に加え、説明書・マニュアル・使い方等も説明書として扱う。
+    Public Function IsManualDocumentName(name As String) As Boolean
+        Dim ext = Path.GetExtension(name)
+        If Not (ext.Equals(".txt", StringComparison.OrdinalIgnoreCase) OrElse
+                ext.Equals(".md", StringComparison.OrdinalIgnoreCase)) Then
+            Return False
+        End If
+        If IsReadmeName(name) OrElse IsChangelogName(name) Then Return True
+        Dim lower = name.ToLowerInvariant()
+        Return name.Contains("説明") OrElse name.Contains("マニュアル") OrElse
+               name.Contains("使い方") OrElse name.Contains("取扱") OrElse
+               name.Contains("導入") OrElse name.Contains("ガイド") OrElse
+               name.Contains("ご案内") OrElse lower.Contains("manual") OrElse
+               lower.Contains("guide") OrElse lower.Contains("howto") OrElse
+               lower.Contains("how_to") OrElse lower.Contains("instruction")
+    End Function
+
     Private Sub AddVersionMentions(result As InspectionResult, source As String, text As String)
         If String.IsNullOrEmpty(text) Then Return
-        For Each m As Match In VersionRegex.Matches(text)
-            Dim v = NormalizeVersion(m.Groups(1).Value)
+        For Each v In ExtractVersions(text)
             If Not result.Versions.Any(Function(x) x.Source = source AndAlso x.Version = v) Then
                 result.Versions.Add(New VersionMention With {.Source = source, .Version = v})
             End If
         Next
     End Sub
 
+    ' テキストから版数らしい表記をすべて抽出し、正規化して返す(出現順・重複なし)。
+    ' 表記ゆれ(全角数字・全角ピリオド・Ver.等の接頭辞・アンダースコア区切り)を
+    ' そろえてから抽出する。
+    Public Function ExtractVersions(text As String) As List(Of String)
+        Dim found As New List(Of String)()
+        If String.IsNullOrEmpty(text) Then Return found
+        Dim normalized = NormalizeVersionNotationText(text)
+        For Each m As Match In VersionRegex.Matches(normalized)
+            Dim v = NormalizeVersion(m.Groups(1).Value)
+            If v <> "" AndAlso Not found.Contains(v) Then found.Add(v)
+        Next
+        For Each m As Match In UnderscoreVersionRegex.Matches(normalized)
+            Dim parts = {m.Groups(1).Value, m.Groups(2).Value,
+                         m.Groups(3).Value, m.Groups(4).Value}.
+                        Where(Function(g) g <> "").ToArray()
+            Dim v = NormalizeVersion(String.Join(".", parts))
+            If v <> "" AndAlso Not found.Contains(v) Then found.Add(v)
+        Next
+        Return found
+    End Function
+
+    ' ラベル付きの版数表記だけを抽出する(説明書本文全体の走査用)。
+    Public Function ExtractLabeledVersions(text As String) As List(Of String)
+        Dim found As New List(Of String)()
+        If String.IsNullOrEmpty(text) Then Return found
+        Dim normalized = NormalizeVersionNotationText(text)
+        For Each m As Match In LabeledVersionRegex.Matches(normalized)
+            Dim raw = ""
+            For g = 1 To 3
+                If m.Groups(g).Success AndAlso m.Groups(g).Value <> "" Then
+                    raw = m.Groups(g).Value
+                    Exit For
+                End If
+            Next
+            If raw = "" Then Continue For
+            Dim v = NormalizeVersion(raw.Replace("_", "."))
+            If v <> "" AndAlso Not found.Contains(v) Then found.Add(v)
+        Next
+        Return found
+    End Function
+
+    ' 全角英数字・全角ピリオド等を半角へそろえる(表記ゆれ吸収)。
+    Public Function NormalizeVersionNotationText(text As String) As String
+        If String.IsNullOrEmpty(text) Then Return ""
+        Dim sb As New StringBuilder(text.Length)
+        For Each c In text
+            Dim code = AscW(c)
+            If code = &H3000 Then
+                sb.Append(" "c)
+            ElseIf code >= &HFF01 AndAlso code <= &HFF5E Then
+                sb.Append(ChrW(code - &HFEE0))
+            Else
+                sb.Append(c)
+            End If
+        Next
+        Return sb.ToString()
+    End Function
+
     ' 1.0.0.0 と 1.0.0 を同じ版として比べるため末尾の .0 を落とす。
+    ' 表記ゆれ(Ver. / バージョン: 等の接頭辞、全角、_ 区切り、末尾の「版」)も
+    ' ここでそろえる。
     Public Function NormalizeVersion(version As String) As String
-        Dim v = version.Trim().TrimStart("v"c, "V"c)
-        Dim parts = v.Split("."c).ToList()
+        If String.IsNullOrWhiteSpace(version) Then Return ""
+        Dim v = NormalizeVersionNotationText(version).Trim()
+        v = Regex.Replace(v, "^(?:バージョン|版数|version|ver)\s*[:：]?\s*",
+                          "", RegexOptions.IgnoreCase)
+        v = v.Trim().TrimStart("."c)
+        If v.EndsWith("版") Then v = v.Substring(0, v.Length - 1).Trim()
+        v = v.TrimStart("v"c, "V"c)
+        v = v.Replace("_", ".").Replace("-", ".").Replace(" ", "")
+        Dim parts = v.Split("."c).Where(Function(p) p <> "").ToList()
+        If parts.Count = 0 Then Return ""
         While parts.Count > 3 AndAlso parts(parts.Count - 1) = "0"
             parts.RemoveAt(parts.Count - 1)
         End While
