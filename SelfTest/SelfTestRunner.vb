@@ -36,6 +36,7 @@ Public Module SelfTestRunner
         TestTreePreview(outputDir)
         TestCsvTsvContentScan(outputDir)
         TestMultipleCardNumbers(outputDir)
+        TestManualVersionConsistency(outputDir)
         TestContentsList()
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
@@ -126,6 +127,84 @@ Public Module SelfTestRunner
         Dim result = ZipInspector.Inspect(zip)
         Check("版数食い違いを警告", HasFinding(result, "版数", FindingSeverity.Warning),
               String.Join(";", result.Versions.Select(Function(v) v.Source & "=" & v.Version)))
+    End Sub
+
+    ' ---------- hub 381: ZIP名と説明書(txt/md)のバージョン照合 ----------
+    Private Sub TestManualVersionConsistency(outputDir As String)
+        ' 説明書(READMEでないtxt)にだけ違う版数があれば専用の警告を出す。
+        Dim zip = MakeZip(outputDir, "GuideTool_v1.2.0.zip", New Dictionary(Of String, String) From {
+            {"GuideTool_v1.2.0/README.txt", "説明"},
+            {"GuideTool_v1.2.0/LICENSE.txt", "規約"},
+            {"GuideTool_v1.2.0/更新履歴.txt", "履歴"},
+            {"GuideTool_v1.2.0/説明書.txt", "このツールのバージョン: 1.3.0 です。使い方は本文を見てください。"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("説明書照合: 説明書だけ違う版数を警告",
+              result.Findings.Any(Function(f) f.Category = "版数" AndAlso
+                                              f.Severity = FindingSeverity.Warning AndAlso
+                                              f.Message.Contains("説明書のバージョン表記がZIP")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("説明書照合: 説明書の版数を抽出",
+              result.Versions.Any(Function(v) v.Source.Contains("説明書.txt") AndAlso
+                                              v.Version = "1.3.0"),
+              String.Join(";", result.Versions.Select(Function(v) v.Source & "=" & v.Version)))
+        Check("説明書判定: txt/mdの説明書名だけ対象",
+              ZipInspector.IsManualDocumentName("説明書.txt") AndAlso
+              ZipInspector.IsManualDocumentName("マニュアル.md") AndAlso
+              ZipInspector.IsManualDocumentName("manual.txt") AndAlso
+              Not ZipInspector.IsManualDocumentName("説明書.csv") AndAlso
+              Not ZipInspector.IsManualDocumentName("data.txt"),
+              "manual document names")
+
+        ' 表記ゆれ(アンダースコア区切り / Ver. / 2桁表記)は食い違いにしない。
+        Dim yure = MakeZip(outputDir, "YureTool_v1_2_0.zip", New Dictionary(Of String, String) From {
+            {"YureTool_v1.2.0/README.txt", "説明"},
+            {"YureTool_v1.2.0/LICENSE.txt", "規約"},
+            {"YureTool_v1.2.0/更新履歴.txt", "履歴"},
+            {"YureTool_v1.2.0/マニュアル.md", "# 使い方" & vbLf & "Ver.1.2" & vbLf & "バージョン: １．２．０"}})
+        Dim yureResult = ZipInspector.Inspect(yure)
+        Check("説明書照合: 表記ゆれは警告しない",
+              Not yureResult.Findings.Any(Function(f) f.Category = "版数" AndAlso
+                                                      f.Severity = FindingSeverity.Warning),
+              String.Join(";", yureResult.Findings.Select(Function(f) f.Message)) & " / " &
+              String.Join(";", yureResult.Versions.Select(Function(v) v.Source & "=" & v.Version)))
+        Check("版数正規化: 表記ゆれ",
+              ZipInspector.NormalizeVersion("Ver. 1.2") = "1.2.0" AndAlso
+              ZipInspector.NormalizeVersion("1_2_3") = "1.2.3" AndAlso
+              ZipInspector.NormalizeVersion("１．２．０") = "1.2.0" AndAlso
+              ZipInspector.NormalizeVersion("バージョン: 2.0") = "2.0.0" AndAlso
+              ZipInspector.NormalizeVersion("1.2.0版") = "1.2.0",
+              "normalize variants")
+        Check("ラベル付き抽出: ラベルなしは拾わない",
+              ZipInspector.ExtractLabeledVersions("ただの数字 9.9.9 と日付 2026.12.30").Count = 0 AndAlso
+              ZipInspector.ExtractLabeledVersions("Version: 3.4.5")(0) = "3.4.5" AndAlso
+              ZipInspector.ExtractLabeledVersions("第2.0版")(0) = "2.0.0",
+              "labeled extraction")
+
+        ' 冒頭2000文字より後ろのラベル付き表記も本文全体から拾う。
+        Dim longIntro = New String("あ"c, 2100)
+        Dim late = MakeZip(outputDir, "LateTool_v1.0.0.zip", New Dictionary(Of String, String) From {
+            {"LateTool_v1.0.0/README.txt", "説明"},
+            {"LateTool_v1.0.0/LICENSE.txt", "規約"},
+            {"LateTool_v1.0.0/更新履歴.txt", "履歴"},
+            {"LateTool_v1.0.0/使い方.txt", longIntro & vbLf & "バージョン: 3.1.0"}})
+        Dim lateResult = ZipInspector.Inspect(late)
+        Check("説明書照合: 本文後半のラベル付き表記も照合",
+              lateResult.Findings.Any(Function(f) f.Category = "版数" AndAlso
+                                                  f.Message.Contains("説明書のバージョン表記がZIP")),
+              String.Join(";", lateResult.Versions.Select(Function(v) v.Source & "=" & v.Version)))
+
+        ' txt/md以外(csv)の版数表記は説明書照合の対象にしない。
+        Dim csvZip = MakeZip(outputDir, "CsvTool_v1.0.0.zip", New Dictionary(Of String, String) From {
+            {"CsvTool_v1.0.0/README.txt", "説明 v1.0.0"},
+            {"CsvTool_v1.0.0/LICENSE.txt", "規約"},
+            {"CsvTool_v1.0.0/更新履歴.txt", "履歴"},
+            {"CsvTool_v1.0.0/data.csv", "name,version" & vbLf & "dummy,9.9.9"}})
+        Dim csvResult = ZipInspector.Inspect(csvZip)
+        Check("説明書照合: csvの版数は対象外",
+              Not csvResult.Versions.Any(Function(v) v.Version = "9.9.9") AndAlso
+              Not csvResult.Findings.Any(Function(f) f.Category = "版数" AndAlso
+                                                     f.Severity = FindingSeverity.Warning),
+              String.Join(";", csvResult.Versions.Select(Function(v) v.Source & "=" & v.Version)))
     End Sub
 
     Private Sub TestFolderStructure(outputDir As String)
