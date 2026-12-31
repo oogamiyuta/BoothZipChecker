@@ -16,6 +16,7 @@ Public Class MainForm
     Protected ReadOnly ReportBox As New TextBox()
     Protected LastResult As InspectionResult
     Protected LastCompareResult As ZipCompareResult
+    Private BatchResults As List(Of InspectionResult)
 
     Public Sub New()
         Text = "BOOTH出品ZIP点検 (" & EditionGate.DisplayName & ")"
@@ -25,7 +26,7 @@ Public Class MainForm
         StartPosition = FormStartPosition.CenterScreen
         AllowDrop = True
 
-        Dim topPanel As New Panel With {.Dock = DockStyle.Top, .Height = 254, .Padding = New Padding(10)}
+        Dim topPanel As New Panel With {.Dock = DockStyle.Top, .Height = 288, .Padding = New Padding(10)}
         Dim guide As New Label With {
             .Text = "出品予定ZIPを選ぶか、ドラッグ&ドロップしてください(読み取り専用)。" &
                     "2件まとめて落とすと版違い点検になります。",
@@ -90,7 +91,17 @@ Public Class MainForm
         AddHandler copyMarkdownListButton.Click, Sub() CopyContentsList(markdown:=True)
         listRow.Controls.AddRange({copyTextListButton, copyMarkdownListButton})
 
+        Dim batchRow As New FlowLayoutPanel With {
+            .Dock = DockStyle.Top, .Height = 34, .Padding = New Padding(0, 4, 0, 0),
+            .WrapContents = False}
+        Dim batchButton As New Button With {.Text = "フォルダを一括点検", .Width = 150, .Height = 28}
+        AddHandler batchButton.Click, AddressOf OnBatchInspect
+        Dim batchCsvButton As New Button With {.Text = "一括結果をCSV保存", .Width = 150, .Height = 28}
+        AddHandler batchCsvButton.Click, AddressOf OnExportBatchCsv
+        batchRow.Controls.AddRange({batchButton, batchCsvButton})
+
         ' Dock=Topは後から追加したものが上になるため、逆順に追加する。
+        topPanel.Controls.Add(batchRow)
         topPanel.Controls.Add(compareExportRow)
         topPanel.Controls.Add(compareRow)
         topPanel.Controls.Add(CompareZipPathBox)
@@ -281,6 +292,70 @@ Public Class MainForm
         FindingsGrid.Columns(2).HeaderText = h2
         FindingsGrid.Columns(3).HeaderText = h3
         FindingsGrid.Columns(4).HeaderText = h4
+    End Sub
+
+    Private Sub OnBatchInspect(sender As Object, e As EventArgs)
+        If Not EditionGate.CanBatchInspect Then
+            MessageBox.Show(Me, "一括点検とCSV保存は有料版の機能です。", "ご案内",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Using dialog As New FolderBrowserDialog()
+            dialog.Description = "点検するZIPがあるフォルダを選んでください。"
+            If dialog.ShowDialog(Me) <> DialogResult.OK Then Return
+            Cursor = Cursors.WaitCursor
+            Try
+                BatchResults = BatchInspector.InspectFolder(dialog.SelectedPath, BuildOptions())
+                SetGridHeaders("ファイル名", "合否", "エラー件数", "警告件数", "情報件数")
+                FindingsGrid.Rows.Clear()
+                For Each result In BatchResults
+                    FindingsGrid.Rows.Add(result.ZipFileName, BatchInspector.ResultLabel(result),
+                                          result.ErrorCount.ToString(), result.WarningCount.ToString(),
+                                          result.InfoCount.ToString())
+                Next
+                SummaryLabel.Text = "一括点検: " & BatchResults.Count & "件 / 合格 " &
+                    BatchResults.Where(Function(r) BatchInspector.ResultLabel(r) = "合格").Count() & "件"
+                ReportBox.Text = If(BatchResults.Count = 0, "フォルダ直下にZIPがありません。", "一括点検が完了しました。")
+            Catch ex As Exception
+                MessageBox.Show(Me, "一括点検に失敗しました: " & ex.Message, "エラー",
+                                MessageBoxButtons.OK, MessageBoxIcon.Error)
+            Finally
+                Cursor = Cursors.Default
+            End Try
+        End Using
+    End Sub
+
+    Private Sub OnExportBatchCsv(sender As Object, e As EventArgs)
+        If Not EditionGate.CanBatchInspect Then
+            MessageBox.Show(Me, "一括点検とCSV保存は有料版の機能です。", "ご案内",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        If BatchResults Is Nothing OrElse BatchResults.Count = 0 Then
+            MessageBox.Show(Me, "先に一括点検を実行してください。", "確認",
+                            MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Return
+        End If
+        Using dialog As New SaveFileDialog()
+            dialog.Filter = "CSVファイル (*.csv)|*.csv"
+            dialog.FileName = "一括点検結果.csv"
+            If dialog.ShowDialog(Me) <> DialogResult.OK Then Return
+            If BatchResults.Any(Function(r) String.Equals(Path.GetFullPath(r.ZipPath),
+                                                        Path.GetFullPath(dialog.FileName),
+                                                        StringComparison.OrdinalIgnoreCase)) Then
+                MessageBox.Show(Me, "点検対象のZIPには保存できません。", "確認",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning)
+                Return
+            End If
+            Try
+                ReportWriter.SaveText(dialog.FileName, BatchInspector.BuildCsv(BatchResults))
+                MessageBox.Show(Me, "保存しました: " & dialog.FileName, "完了",
+                                MessageBoxButtons.OK, MessageBoxIcon.Information)
+            Catch ex As Exception
+                MessageBox.Show(Me, "保存に失敗しました: " & ex.Message, "エラー",
+                                MessageBoxButtons.OK, MessageBoxIcon.Error)
+            End Try
+        End Using
     End Sub
 
     Private Sub OnInspect(sender As Object, e As EventArgs)

@@ -40,6 +40,7 @@ Public Module SelfTestRunner
         TestMultipleCardNumbers(outputDir)
         TestManualVersionConsistency(outputDir)
         TestContentsList()
+        TestBatchCsv(outputDir)
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -1115,6 +1116,38 @@ Private Sub TestPersonalInfo(outputDir As String)
               ContentsListBuilder.BuildTextList(empty).Contains("(ファイルはありません)") AndAlso
               ContentsListBuilder.BuildMarkdownList(empty).Contains("合計 (0件)"),
               ContentsListBuilder.BuildTextList(empty))
+    End Sub
+
+    Private Sub TestBatchCsv(outputDir As String)
+        Dim folder = Path.Combine(outputDir, "batch-test")
+        Directory.CreateDirectory(folder)
+        MakeZip(folder, "clean,zip.zip", New Dictionary(Of String, String) From {
+            {"Tool/README.txt", "説明"}, {"Tool/LICENSE.txt", "規約"},
+            {"Tool/更新履歴.txt", "履歴"}, {"Tool/data.txt", "data"}})
+        MakeZip(folder, "warning.zip", New Dictionary(Of String, String) From {
+            {"Tool/data.txt", "data"}})
+        File.WriteAllText(Path.Combine(folder, "broken.zip"), "not a zip")
+        Dim results = BatchInspector.InspectFolder(folder)
+        Dim clean = results.Single(Function(r) r.ZipFileName = "clean,zip.zip")
+        Dim warning = results.Single(Function(r) r.ZipFileName = "warning.zip")
+        Dim broken = results.Single(Function(r) r.ZipFileName = "broken.zip")
+        Dim csvPath = Path.Combine(outputDir, "batch-result.csv")
+        ReportWriter.SaveText(csvPath, BatchInspector.BuildCsv(results))
+        Dim bytes = File.ReadAllBytes(csvPath)
+        Dim lines = File.ReadAllLines(csvPath, Encoding.UTF8)
+        Check("一括点検: 3件を処理", results.Count = 3, "count=" & results.Count)
+        Check("一括CSV: BOMと見出しを含む4行", bytes.Length >= 3 AndAlso
+              bytes(0) = &HEF AndAlso bytes(1) = &HBB AndAlso bytes(2) = &HBF AndAlso
+              lines.Length = 4 AndAlso lines(0).StartsWith("ファイル名,合否,"), "lines=" & lines.Length)
+        Check("一括CSV: カンマ入りファイル名と合格を出力",
+              BatchInspector.ResultLabel(clean) = "合格" AndAlso
+              lines.Any(Function(line) line.StartsWith("""clean,zip.zip"",合格,")), String.Join(";", lines))
+        Check("一括CSV: 警告件数を出力", warning.WarningCount > 0 AndAlso
+              lines.Any(Function(line) line = "warning.zip," & BatchInspector.ResultLabel(warning) &
+                  "," & warning.ErrorCount & "," & warning.WarningCount & "," & warning.InfoCount &
+                  "," & warning.FileCount), String.Join(";", lines))
+        Check("一括CSV: 壊れたZIPを不合格で出力", BatchInspector.ResultLabel(broken) = "不合格" AndAlso
+              lines.Any(Function(line) line.StartsWith("broken.zip,不合格,")), String.Join(";", lines))
     End Sub
 
 End Module
