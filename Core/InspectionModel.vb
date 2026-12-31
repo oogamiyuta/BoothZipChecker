@@ -61,6 +61,16 @@ Public Class InspectionOptions
     Public Const DefaultMaxFileBytes As Long = 200L * 1024 * 1024
     ' 必須ファイル名(部分一致、大文字小文字を区別しない)。
     Public Property RequiredFilePatterns As New List(Of String)
+    ' 必須同梱ファイルのパターン一覧(hub 354)。1件が1種類の必須ファイルを表し、
+    ' 「表示名:候補1|候補2|...」の形式で、ファイル名が候補のどれかを
+    ' 含んでいれば同梱ありとみなす(部分一致、大文字小文字を区別しない)。
+    ' 「:」がなければ全体がそのまま候補になる。プリセット等から編集できる。
+    Public Property BundledRequiredPatterns As New List(Of String)(
+        DefaultBundledRequiredPatterns)
+
+    Public Shared ReadOnly DefaultBundledRequiredPatterns As String() = {
+        "README:readme|読んで|はじめに|最初に|manual",
+        "利用規約/ライセンス:利用規約|ライセンス|使用許諾|license|licence|eula|copying"}
     ' 混入チェックから除外するパターン(部分一致)。
     Public Property IgnorePatterns As New List(Of String)
     ' カスタム混入ルール(ワイルドカード * ? 、パス全体かファイル名に一致)。
