@@ -26,6 +26,7 @@ Public Module SelfTestRunner
         TestBrokenZip(outputDir)
         TestReportsAndHelpers(outputDir)
         TestOptions(outputDir)
+        TestSizeLimits(outputDir)
         TestContaminationSeverity(outputDir)
         TestWindowsPaths(outputDir)
         TestCustomRules(outputDir)
@@ -496,6 +497,48 @@ Public Module SelfTestRunner
               Not ZipInspector.GlobMatch("*.pdb", "a/b.dll"),
               "glob match")
     End Sub
+    ' Hub347: 容量上限(総容量・個別ファイル)の照合。
+    Private Sub TestSizeLimits(outputDir As String)
+        ' 個別上限だけ小さくする: tool.exe(10文字=10バイト相当)が対象。
+        Dim zip = MakeZip(outputDir, "SizeLimits.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/tool.exe", "MZ-dummy-longer-content"}})
+        Dim perFile As New InspectionOptions With {.MaxFileBytes = 10, .MaxTotalBytes = 0}
+        Dim r1 = ZipInspector.Inspect(zip, perFile)
+        Check("容量: 個別上限超過を警告",
+              r1.Findings.Any(Function(f) f.Category = "容量" AndAlso
+                                          f.Severity = FindingSeverity.Warning AndAlso
+                                          f.Target.EndsWith("tool.exe")),
+              String.Join(";", r1.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("容量: 総容量の照合OFFでは総容量警告なし",
+              Not r1.Findings.Any(Function(f) f.Category = "容量" AndAlso
+                                             f.Target = "(ZIP全体)"),
+              String.Join(";", r1.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+        ' 総容量だけ小さくする: 個別警告は出ず、総容量警告だけ出る。
+        Dim totalOnly As New InspectionOptions With {.MaxFileBytes = 0, .MaxTotalBytes = 10}
+        Dim r2 = ZipInspector.Inspect(zip, totalOnly)
+        Check("容量: 総容量超過を警告",
+              r2.Findings.Any(Function(f) f.Category = "容量" AndAlso
+                                          f.Severity = FindingSeverity.Warning AndAlso
+                                          f.Target = "(ZIP全体)"),
+              String.Join(";", r2.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("容量: 個別の照合OFFでは個別警告なし",
+              Not r2.Findings.Any(Function(f) f.Category = "容量" AndAlso
+                                             f.Target.EndsWith("tool.exe")),
+              String.Join(";", r2.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+        ' 既定の上限では通常サイズのZIPに容量警告は出ない。
+        Dim r3 = ZipInspector.Inspect(zip)
+        Check("容量: 既定上限では警告なし",
+              Not HasFinding(r3, "容量"),
+              String.Join(";", r3.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("容量: 既定上限の値",
+              InspectionOptions.DefaultMaxTotalBytes = 500L * 1024 * 1024 AndAlso
+              InspectionOptions.DefaultMaxFileBytes = 200L * 1024 * 1024,
+              "defaults changed")
+    End Sub
+
     Private Sub TestZipCompare(outputDir As String)
         ' 旧版(左)と新版(右)。最上位フォルダ名だけが版数で違う。
         Dim leftZip = MakeZip(outputDir, "CompareOld_v1.0.0.zip", New Dictionary(Of String, String) From {

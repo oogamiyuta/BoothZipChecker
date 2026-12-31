@@ -117,6 +117,7 @@ Public Module ZipInspector
 
         CheckDocuments(result)
         CheckRequiredFiles(result, options)
+        CheckSizeLimits(result, options)
         CheckVersions(result, textContents, exeVersions, options)
         CheckFolderStructure(result)
         CheckContamination(result, options)
@@ -217,6 +218,34 @@ Public Module ZipInspector
                            "同梱漏れでないか確認し、不要ならプリセットから外してください。")
             End If
         Next
+    End Sub
+
+    ' ---------- 容量上限 (hub 347) ----------
+
+    ' ZIPの総容量(展開後サイズの合計)と個別ファイルの容量を、
+    ' 設定された上限と照合し、超えたものを警告する。
+    ' 上限は InspectionOptions で変更でき、0以下なら照合しない。
+    Private Sub CheckSizeLimits(result As InspectionResult, options As InspectionOptions)
+        If options.MaxTotalBytes > 0 AndAlso result.TotalBytes > options.MaxTotalBytes Then
+            result.Add("容量", FindingSeverity.Warning, "(ZIP全体)",
+                       "ZIPの総容量が上限を超えています(合計 " &
+                       ReportWriter.FormatBytes(result.TotalBytes) & " / 上限 " &
+                       ReportWriter.FormatBytes(options.MaxTotalBytes) & ")。",
+                       "不要なファイルを除くか分割して出品してください。" &
+                       "上限は点検オプション(MaxTotalBytes)で変更できます。")
+        End If
+        If options.MaxFileBytes > 0 Then
+            For Each entry In result.Entries.Where(Function(e) Not e.IsDirectory)
+                If entry.Length > options.MaxFileBytes Then
+                    result.Add("容量", FindingSeverity.Warning, entry.FullName,
+                               "ファイルの容量が上限を超えています(" &
+                               ReportWriter.FormatBytes(entry.Length) & " / 上限 " &
+                               ReportWriter.FormatBytes(options.MaxFileBytes) & ")。",
+                               "ファイルを圧縮・分割するか、配布方法を見直してください。" &
+                               "上限は点検オプション(MaxFileBytes)で変更できます。")
+                End If
+            Next
+        End If
     End Sub
 
     ' ---------- 版数表記 ----------
