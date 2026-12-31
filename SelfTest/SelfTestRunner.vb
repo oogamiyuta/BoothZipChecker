@@ -27,6 +27,7 @@ Public Module SelfTestRunner
         TestReportsAndHelpers(outputDir)
         TestOptions(outputDir)
         TestBundledFiles(outputDir)
+        TestSizeLimits(outputDir)
         TestContaminationSeverity(outputDir)
         TestWindowsPaths(outputDir)
         TestCustomRules(outputDir)
@@ -37,6 +38,8 @@ Public Module SelfTestRunner
         TestTreePreview(outputDir)
         TestCsvTsvContentScan(outputDir)
         TestMultipleCardNumbers(outputDir)
+        TestManualVersionConsistency(outputDir)
+        TestContentsList()
 
         Dim summary = "selftest (" & EditionGate.DisplayName & "): " &
                       _pass & "件合格 / " & _fail & "件不合格"
@@ -126,6 +129,84 @@ Public Module SelfTestRunner
         Dim result = ZipInspector.Inspect(zip)
         Check("版数食い違いを警告", HasFinding(result, "版数", FindingSeverity.Warning),
               String.Join(";", result.Versions.Select(Function(v) v.Source & "=" & v.Version)))
+    End Sub
+
+    ' ---------- hub 381: ZIP名と説明書(txt/md)のバージョン照合 ----------
+    Private Sub TestManualVersionConsistency(outputDir As String)
+        ' 説明書(READMEでないtxt)にだけ違う版数があれば専用の警告を出す。
+        Dim zip = MakeZip(outputDir, "GuideTool_v1.2.0.zip", New Dictionary(Of String, String) From {
+            {"GuideTool_v1.2.0/README.txt", "説明"},
+            {"GuideTool_v1.2.0/LICENSE.txt", "規約"},
+            {"GuideTool_v1.2.0/更新履歴.txt", "履歴"},
+            {"GuideTool_v1.2.0/説明書.txt", "このツールのバージョン: 1.3.0 です。使い方は本文を見てください。"}})
+        Dim result = ZipInspector.Inspect(zip)
+        Check("説明書照合: 説明書だけ違う版数を警告",
+              result.Findings.Any(Function(f) f.Category = "版数" AndAlso
+                                              f.Severity = FindingSeverity.Warning AndAlso
+                                              f.Message.Contains("説明書のバージョン表記がZIP")),
+              String.Join(";", result.Findings.Select(Function(f) f.Message)))
+        Check("説明書照合: 説明書の版数を抽出",
+              result.Versions.Any(Function(v) v.Source.Contains("説明書.txt") AndAlso
+                                              v.Version = "1.3.0"),
+              String.Join(";", result.Versions.Select(Function(v) v.Source & "=" & v.Version)))
+        Check("説明書判定: txt/mdの説明書名だけ対象",
+              ZipInspector.IsManualDocumentName("説明書.txt") AndAlso
+              ZipInspector.IsManualDocumentName("マニュアル.md") AndAlso
+              ZipInspector.IsManualDocumentName("manual.txt") AndAlso
+              Not ZipInspector.IsManualDocumentName("説明書.csv") AndAlso
+              Not ZipInspector.IsManualDocumentName("data.txt"),
+              "manual document names")
+
+        ' 表記ゆれ(アンダースコア区切り / Ver. / 2桁表記)は食い違いにしない。
+        Dim yure = MakeZip(outputDir, "YureTool_v1_2_0.zip", New Dictionary(Of String, String) From {
+            {"YureTool_v1.2.0/README.txt", "説明"},
+            {"YureTool_v1.2.0/LICENSE.txt", "規約"},
+            {"YureTool_v1.2.0/更新履歴.txt", "履歴"},
+            {"YureTool_v1.2.0/マニュアル.md", "# 使い方" & vbLf & "Ver.1.2" & vbLf & "バージョン: １．２．０"}})
+        Dim yureResult = ZipInspector.Inspect(yure)
+        Check("説明書照合: 表記ゆれは警告しない",
+              Not yureResult.Findings.Any(Function(f) f.Category = "版数" AndAlso
+                                                      f.Severity = FindingSeverity.Warning),
+              String.Join(";", yureResult.Findings.Select(Function(f) f.Message)) & " / " &
+              String.Join(";", yureResult.Versions.Select(Function(v) v.Source & "=" & v.Version)))
+        Check("版数正規化: 表記ゆれ",
+              ZipInspector.NormalizeVersion("Ver. 1.2") = "1.2.0" AndAlso
+              ZipInspector.NormalizeVersion("1_2_3") = "1.2.3" AndAlso
+              ZipInspector.NormalizeVersion("１．２．０") = "1.2.0" AndAlso
+              ZipInspector.NormalizeVersion("バージョン: 2.0") = "2.0.0" AndAlso
+              ZipInspector.NormalizeVersion("1.2.0版") = "1.2.0",
+              "normalize variants")
+        Check("ラベル付き抽出: ラベルなしは拾わない",
+              ZipInspector.ExtractLabeledVersions("ただの数字 9.9.9 と日付 2026.12.30").Count = 0 AndAlso
+              ZipInspector.ExtractLabeledVersions("Version: 3.4.5")(0) = "3.4.5" AndAlso
+              ZipInspector.ExtractLabeledVersions("第2.0版")(0) = "2.0.0",
+              "labeled extraction")
+
+        ' 冒頭2000文字より後ろのラベル付き表記も本文全体から拾う。
+        Dim longIntro = New String("あ"c, 2100)
+        Dim late = MakeZip(outputDir, "LateTool_v1.0.0.zip", New Dictionary(Of String, String) From {
+            {"LateTool_v1.0.0/README.txt", "説明"},
+            {"LateTool_v1.0.0/LICENSE.txt", "規約"},
+            {"LateTool_v1.0.0/更新履歴.txt", "履歴"},
+            {"LateTool_v1.0.0/使い方.txt", longIntro & vbLf & "バージョン: 3.1.0"}})
+        Dim lateResult = ZipInspector.Inspect(late)
+        Check("説明書照合: 本文後半のラベル付き表記も照合",
+              lateResult.Findings.Any(Function(f) f.Category = "版数" AndAlso
+                                                  f.Message.Contains("説明書のバージョン表記がZIP")),
+              String.Join(";", lateResult.Versions.Select(Function(v) v.Source & "=" & v.Version)))
+
+        ' txt/md以外(csv)の版数表記は説明書照合の対象にしない。
+        Dim csvZip = MakeZip(outputDir, "CsvTool_v1.0.0.zip", New Dictionary(Of String, String) From {
+            {"CsvTool_v1.0.0/README.txt", "説明 v1.0.0"},
+            {"CsvTool_v1.0.0/LICENSE.txt", "規約"},
+            {"CsvTool_v1.0.0/更新履歴.txt", "履歴"},
+            {"CsvTool_v1.0.0/data.csv", "name,version" & vbLf & "dummy,9.9.9"}})
+        Dim csvResult = ZipInspector.Inspect(csvZip)
+        Check("説明書照合: csvの版数は対象外",
+              Not csvResult.Versions.Any(Function(v) v.Version = "9.9.9") AndAlso
+              Not csvResult.Findings.Any(Function(f) f.Category = "版数" AndAlso
+                                                     f.Severity = FindingSeverity.Warning),
+              String.Join(";", csvResult.Versions.Select(Function(v) v.Source & "=" & v.Version)))
     End Sub
 
     Private Sub TestFolderStructure(outputDir As String)
@@ -470,6 +551,48 @@ Public Module SelfTestRunner
               InspectionOptions.DefaultBundledRequiredPatterns.Length = 2 AndAlso
               InspectionOptions.DefaultBundledRequiredPatterns(0).StartsWith("README:") AndAlso
               InspectionOptions.DefaultBundledRequiredPatterns(1).Contains("利用規約"),
+              "defaults changed")
+    End Sub
+
+    ' Hub347: 容量上限(総容量・個別ファイル)の照合。
+    Private Sub TestSizeLimits(outputDir As String)
+        ' 個別上限だけ小さくする: tool.exe(10文字=10バイト相当)が対象。
+        Dim zip = MakeZip(outputDir, "SizeLimits.zip", New Dictionary(Of String, String) From {
+            {"SampleTool/README.txt", "説明"},
+            {"SampleTool/LICENSE.txt", "規約"},
+            {"SampleTool/更新履歴.txt", "履歴"},
+            {"SampleTool/tool.exe", "MZ-dummy-longer-content"}})
+        Dim perFile As New InspectionOptions With {.MaxFileBytes = 10, .MaxTotalBytes = 0}
+        Dim r1 = ZipInspector.Inspect(zip, perFile)
+        Check("容量: 個別上限超過を警告",
+              r1.Findings.Any(Function(f) f.Category = "容量" AndAlso
+                                          f.Severity = FindingSeverity.Warning AndAlso
+                                          f.Target.EndsWith("tool.exe")),
+              String.Join(";", r1.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("容量: 総容量の照合OFFでは総容量警告なし",
+              Not r1.Findings.Any(Function(f) f.Category = "容量" AndAlso
+                                             f.Target = "(ZIP全体)"),
+              String.Join(";", r1.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+        ' 総容量だけ小さくする: 個別警告は出ず、総容量警告だけ出る。
+        Dim totalOnly As New InspectionOptions With {.MaxFileBytes = 0, .MaxTotalBytes = 10}
+        Dim r2 = ZipInspector.Inspect(zip, totalOnly)
+        Check("容量: 総容量超過を警告",
+              r2.Findings.Any(Function(f) f.Category = "容量" AndAlso
+                                          f.Severity = FindingSeverity.Warning AndAlso
+                                          f.Target = "(ZIP全体)"),
+              String.Join(";", r2.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("容量: 個別の照合OFFでは個別警告なし",
+              Not r2.Findings.Any(Function(f) f.Category = "容量" AndAlso
+                                             f.Target.EndsWith("tool.exe")),
+              String.Join(";", r2.Findings.Select(Function(f) f.Category & ":" & f.Target)))
+        ' 既定の上限では通常サイズのZIPに容量警告は出ない。
+        Dim r3 = ZipInspector.Inspect(zip)
+        Check("容量: 既定上限では警告なし",
+              Not HasFinding(r3, "容量"),
+              String.Join(";", r3.Findings.Select(Function(f) f.Category & ":" & f.Message)))
+        Check("容量: 既定上限の値",
+              InspectionOptions.DefaultMaxTotalBytes = 500L * 1024 * 1024 AndAlso
+              InspectionOptions.DefaultMaxFileBytes = 200L * 1024 * 1024,
               "defaults changed")
     End Sub
 
@@ -931,6 +1054,67 @@ Private Sub TestPersonalInfo(outputDir As String)
               result.Findings.Any(Function(f) f.Message.Contains("入れ子") AndAlso
                                               f.Severity = FindingSeverity.Info),
               String.Join(";", result.Findings.Select(Function(f) f.Message)))
+    End Sub
+
+
+    ' Hub485/323: 構成リスト(テキスト/Markdown)の生成検証。
+    Private Sub TestContentsList()
+        Dim result As New InspectionResult With {.ZipFileName = "SampleTool_v1.2.0.zip"}
+        result.Entries.Add(New ZipEntryInfo With {
+            .FullName = "SampleTool/", .Name = "", .Length = 0, .IsDirectory = True})
+        result.Entries.Add(New ZipEntryInfo With {
+            .FullName = "SampleTool/SampleTool.exe", .Name = "SampleTool.exe", .Length = 1024})
+        result.Entries.Add(New ZipEntryInfo With {
+            .FullName = "SampleTool/README.txt", .Name = "README.txt", .Length = 512})
+        result.Entries.Add(New ZipEntryInfo With {
+            .FullName = "SampleTool/a|b.txt", .Name = "a|b.txt", .Length = 0})
+
+        Check("構成リスト: フォルダを除き3件", ContentsListBuilder.FileEntries(result).Count = 3,
+              "count=" & ContentsListBuilder.FileEntries(result).Count)
+        Check("構成リスト: 合計は1536B", ContentsListBuilder.TotalBytes(result) = 1536,
+              "total=" & ContentsListBuilder.TotalBytes(result))
+        Check("構成リスト: バイト数生表記は桁区切り付き",
+              ContentsListBuilder.FormatRawBytes(0) = "0 B" AndAlso
+              ContentsListBuilder.FormatRawBytes(512) = "512 B" AndAlso
+              ContentsListBuilder.FormatRawBytes(1536) = "1,536 B" AndAlso
+              ContentsListBuilder.FormatRawBytes(1234567) = "1,234,567 B",
+              ContentsListBuilder.FormatRawBytes(1234567))
+        Check("構成リスト: サイズ整形 0B/512B/1.0KB",
+              ContentsListBuilder.FormatSize(0) = "0 B" AndAlso
+              ContentsListBuilder.FormatSize(512) = "512 B" AndAlso
+              ContentsListBuilder.FormatSize(1024) = "1.0 KB" AndAlso
+              ContentsListBuilder.FormatSize(1536) = "1.5 KB",
+              ContentsListBuilder.FormatSize(1536))
+        Dim textList = ContentsListBuilder.BuildTextList(result)
+        Check("構成リスト(テキスト): 見出しと対象ZIPと合計を含む",
+              textList.Contains("【同梱ファイル一覧】") AndAlso
+              textList.Contains("SampleTool_v1.2.0.zip") AndAlso
+              textList.Contains("合計: 3件 / 1.5 KB (1,536 B)"),
+              textList)
+        Check("構成リスト(テキスト): パス順でファイル行を含む",
+              textList.Contains("- SampleTool/README.txt (512 B)") AndAlso
+              textList.IndexOf("README.txt") < textList.IndexOf("SampleTool.exe"),
+              textList)
+        Dim md = ContentsListBuilder.BuildMarkdownList(result)
+        Check("構成リスト(Markdown): 表ヘッダーと行と合計行を含む",
+              md.Contains("| ファイル名 | サイズ |") AndAlso
+              md.Contains("| SampleTool/README.txt | 512 B (512 B) |") AndAlso
+              md.Contains("| SampleTool/SampleTool.exe | 1.0 KB (1,024 B) |") AndAlso
+              md.Contains("| **合計 (3件)** | **1.5 KB (1,536 B)** |"),
+              md)
+        Check("構成リスト(Markdown): パイプはエスケープされる",
+              md.Contains("a\|b.txt") AndAlso
+              ContentsListBuilder.EscapeMarkdownCell("a|b") = "a\|b",
+              md)
+        Check("構成リスト(Markdown): アンダースコア等の記法記号もエスケープされる",
+              ContentsListBuilder.EscapeMarkdownCell("__init__.py") = "\_\_init\_\_.py" AndAlso
+              ContentsListBuilder.EscapeMarkdownCell("a`b*c") = "a\`b\*c",
+              ContentsListBuilder.EscapeMarkdownCell("__init__.py"))
+        Dim empty = New InspectionResult With {.ZipFileName = "Empty.zip"}
+        Check("構成リスト: 空ZIPでも生成できる",
+              ContentsListBuilder.BuildTextList(empty).Contains("(ファイルはありません)") AndAlso
+              ContentsListBuilder.BuildMarkdownList(empty).Contains("合計 (0件)"),
+              ContentsListBuilder.BuildTextList(empty))
     End Sub
 
 End Module

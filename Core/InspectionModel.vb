@@ -51,6 +51,14 @@ End Class
 Public Class InspectionOptions
     ' 期待する版数(空なら照合しない)。有料版プリセットから渡される。
     Public Property ExpectedVersion As String = ""
+    ' 容量上限(バイト)。0以下ならその照合をしない。
+    ' 既定はBOOTHのファイルサイズ上限の目安(総容量500MB / 個別200MB)。
+    ' プリセット等から差し替えて変更できる。
+    Public Property MaxTotalBytes As Long = DefaultMaxTotalBytes
+    Public Property MaxFileBytes As Long = DefaultMaxFileBytes
+
+    Public Const DefaultMaxTotalBytes As Long = 500L * 1024 * 1024
+    Public Const DefaultMaxFileBytes As Long = 200L * 1024 * 1024
     ' 必須ファイル名(部分一致、大文字小文字を区別しない)。
     Public Property RequiredFilePatterns As New List(Of String)
     ' 必須同梱ファイルのパターン一覧(hub 354)。1件が1種類の必須ファイルを表し、
